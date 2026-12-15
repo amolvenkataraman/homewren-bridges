@@ -96,7 +96,11 @@ because they set it up.
 - `state`: the mapping table (channels, DMs, messages, users): a snapshot,
   plus `<state>.journal` with the changes since (one synced line each,
   folded into the snapshot once it passes 1 MiB). Both hold webhook tokens,
-  so both are mode 0600. Back them up together, with the server.
+  so both are mode 0600. Back them up together, with the server. While the
+  bridge runs it holds a lock (`flock`) on `<state>.lock`: a second bridge
+  on the same state exits at once ("in use by another hcp-discord").
+  Message mappings are pruned at start and daily: those older than 30 days,
+  and beyond the newest 10,000 per channel, go (see Limits).
 - `links`: channels to bridge at start (optional: the owner can open them
   from HCP instead). Their portals belong to the owner.
 - Optional: `max_file_bytes` (default 10 MiB, Discord's upload limit for
@@ -110,6 +114,149 @@ because they set it up.
 go build -o hcp-discord ./cmd/hcp-discord
 HCP_BRIDGE_TOKEN=hcp_bridge_… DISCORD_BOT_TOKEN=… ./hcp-discord -config discord-bridge.json
 ```
+
+The tokens can also come from files: `HCP_BRIDGE_TOKEN_FILE` and
+`DISCORD_BOT_TOKEN_FILE` name them (surrounding whitespace is trimmed).
+A named file that is missing, unreadable or empty stops the bridge with an
+error, as does setting both `NAME` and `NAME_FILE`; it never falls back.
+The config file holds no tokens.
+
+## Running in production
+
+Run one instance per owner, as a systemd template unit:
+`hcp-discord@alice.service` reads `/etc/hcp-discord/alice.json` and keeps
+its state in `/var/lib/hcp-discord/alice/`.
+
+```
+useradd --system --home-dir /var/lib/hcp-discord --shell /usr/sbin/nologin hcp-discord
+install -o root -g root -m 0755 hcp-discord /usr/local/bin/hcp-discord
+install -d -o root -g root -m 0700 /etc/hcp-discord
+# the tokens, root-only: systemd hands them to the service (LoadCredential)
+install -m 0600 /dev/stdin /etc/hcp-discord/alice.hcp-token     # paste, then Ctrl-D
+install -m 0600 /dev/stdin /etc/hcp-discord/alice.discord-token
+```
+
+`/etc/hcp-discord/alice.json` (root-owned, 0644 is fine: no secrets):
+
+```json
+{
+  "hcp_url": "https://chat.home.example/v1",
+  "state": "/var/lib/hcp-discord/alice/discord-state.json"
+}
+```
+
+`/etc/systemd/system/hcp-discord@.service`:
+
+```ini
+[Unit]
+Description=HCP Discord bridge for %i
+# Start after hcpd when it runs here (adjust the name to your hcpd unit).
+# The bridge also waits for hcpd itself, so this is about order, not need.
+Wants=network-online.target hcpd.service
+After=network-online.target hcpd.service
+
+[Service]
+Type=simple
+User=hcp-discord
+Group=hcp-discord
+ExecStart=/usr/local/bin/hcp-discord -config /etc/hcp-discord/%i.json
+Restart=always
+RestartSec=5
+# Tokens as credentials: readable only by this service, never in the
+# environment of anything else.
+LoadCredential=hcp-bridge-token:/etc/hcp-discord/%i.hcp-token
+LoadCredential=discord-bot-token:/etc/hcp-discord/%i.discord-token
+Environment=HCP_BRIDGE_TOKEN_FILE=%d/hcp-bridge-token
+Environment=DISCORD_BOT_TOKEN_FILE=%d/discord-bot-token
+# State: /var/lib/hcp-discord/%i, owned by the service user, 0700.
+StateDirectory=hcp-discord/%i
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/hcp-discord/%i
+UMask=077
+# Hardening: it needs only outbound TCP and its state directory.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```
+systemctl daemon-reload
+systemctl enable --now hcp-discord@alice
+journalctl -u hcp-discord@alice -f
+```
+
+If your systemd is older than 247 (no `%d`), use a root-owned 0600
+`EnvironmentFile=/etc/hcp-discord/%i.env` holding
+`HCP_BRIDGE_TOKEN=…` and `DISCORD_BOT_TOKEN=…` instead of the
+`LoadCredential` and `Environment` lines.
+
+What the bridge does about failures, so `Restart=always` is a last resort:
+
+- **hcpd down or restarting.** At start the bridge waits for hcpd (backoff
+  up to a minute) instead of exiting. While running, requests hcpd doesn't
+  answer (refused, reset, timed out) or answers with a 5xx are tried again
+  for about 25 s, and then the event waits and is tried again, at most a
+  minute apart, for as long as hcpd is away. Discord events queue in order
+  behind it (1024 in memory); past that Discord replays them when the
+  Gateway session resumes, or the catch-up after a new session fetches the
+  messages. Nothing said on Discord meanwhile is dropped.
+- **Discord down or failing.** HCP messages wait the same way: the event
+  cursor doesn't move past a message that failed for a passing reason, so
+  a restart replays it. A message Discord refuses for good is marked
+  `failed` at home with the reason. If hcpd and Discord both answer and
+  one message still fails five times, it is given up and marked `failed`,
+  so it can't block the rest.
+- **Crashes.** Each post is recorded as pending before it is made. After a
+  crash between posting and recording, the bridge finds the post on
+  Discord instead of posting again; bot posts also carry a nonce
+  (`enforce_nonce`), which Discord deduplicates for a few minutes.
+- **Files.** A file that fails to copy for a passing reason is tried three
+  times before it becomes `[file not bridged: name]`.
+- **Timeouts.** Connecting and TLS take at most 10 s; a Discord request at
+  most 2 minutes (headers within 30 s); an hcpd request a minute (uploads
+  and downloads 5); the event long-poll its own 30 s plus 20 s.
+
+### Recommended bot setup
+
+- One bot (one application) per bridge, so a leaked token or a ban touches
+  one owner, and **Public Bot** off.
+- Only the privileged intent it needs: **Message Content**. Leave
+  *Presence* and *Server Members* off.
+- Least permissions, granted per channel where you can: *View Channels*,
+  *Send Messages*, *Read Message History* (catch-up needs it), *Add
+  Reactions*, *Attach Files*, *Manage Webhooks* (per-person names), and
+  *Manage Messages* only if deletions at home should remove Discord
+  people's messages. Never *Administrator*.
+- Rotate the bot token (**Reset Token**) and the HCP token
+  (`POST /v1/me/bridges/{id}/token`) if either may have leaked, and back up
+  the state directory with the server.
 
 ## 4. Start chats: channels and DMs
 
@@ -191,7 +338,9 @@ and resumes the session so nothing said during a blip is lost. A new
 session (after a restart or a crash, or when Discord won't resume) replays
 nothing, so the bridge then catches up: for each portal it fetches the
 messages after the newest one it relayed from Discord (up to 1000 per
-channel) and relays them in order, skipping any already relayed.
+channel) and relays them in order, skipping any already relayed. Outages
+of hcpd or Discord, crashes and failed files are covered under "Running in
+production".
 
 ## Tests
 
@@ -200,24 +349,30 @@ GOFLAGS=-mod=mod GOPROXY=off go test ./...
 ```
 
 `discordapi` runs against `fakediscord`, an in-memory Discord (Gateway over
-WebSocket plus REST over httptest, with DM channels, guild members, and
-error 50007 for people who share no server with the bot or closed their
-DMs). `TestOpenChatStub` runs the bridge against `fakediscord` and a small
-stub of the HCP API, for open-chat answers and DM portals. With
+WebSocket plus REST over httptest, with DM channels, guild members,
+enforced nonces, time-based snowflakes, error 50007 for people who share
+no server with the bot or closed their DMs, and 429s, 5xx and resets on
+demand). `TestOpenChatStub` runs the bridge against `fakediscord` and a
+small stub of the HCP API, for open-chat answers and DM portals. With
 `DATABASE_URL` set (for example
 `postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable`), the other `bridge`
 tests build hcpd from `../../hcp` (or `$HCPD_SRC`), make their own database
 with `psql`, run hcpd, and check messages, edits, deletes, replies,
 reactions and files both ways, labelled relay, the red lock, resume, rate
 limits, chat-command linking, open-chat (channels, DMs, errors), DMs from
-strangers under the contact rules, and restarts. The database is dropped
-afterwards.
+strangers under the contact rules, and restarts. `outage_test.go` kills
+and restarts hcpd (an outage several times the client's retry window, and
+a bridge started before hcpd), fails Discord's REST API and CDN, and
+crashes the bridge between a post and its mapping. The database is dropped
+afterwards. If another hcpd on the machine holds the calls port, set
+`HCP_CALLS=off` for the tests' hcpd.
 
 The bridge conformance suite (`../conformance`) also runs this bridge,
 through `cmd/hcp-discord-conformance`: the bridge plus `fakediscord`, with
 the suite's remote control in front. It declares `open`, `open_group` and
 `labels`; a suite user's direct chat `@<id>` is the bot's DM channel with
-them, and the bot's plain posts there are reported with the owner as `name`. Its one hook into the bridge is `Bridge.Link`
+them, and the bot's plain posts there are reported with the owner as
+`name`. Its one hook into the bridge is `Bridge.Link`
 (`bridge/conformance_hook.go`), to link chats the suite creates with
 `portal` left on; the others are opened from HCP like any.
 
@@ -235,9 +390,22 @@ control API, for the load tests in `hcp/tools/loadtest` (see its README).
 - Threads, forum channels, group DMs, stickers (shown as text), embeds,
   polls, voice and custom-emoji reactions are not bridged.
 - No backfill of a channel's past messages.
-- After a new session, only new messages are caught up: edits, deletes and
-  reactions made while the bridge was down, and DMs from people with no
-  portal yet, are not.
+- While the bridge itself is down (stopped, crashed, or a Gateway session
+  Discord wouldn't resume), only new messages are caught up afterwards:
+  edits, deletes and reactions made meanwhile are not recovered, nor are
+  DMs from people with no portal yet. (An hcpd outage alone loses none of
+  these: the bridge stays connected to Discord and holds them.)
+- The catch-up stops at 1,000 messages per channel (ten pages of 100); a
+  longer gap loses the older part, and the log says so.
+- A channel with nothing relayed from Discord yet is not caught up at all.
+- The crash safeguard for webhook posts looks back from five minutes
+  before the post and matches on webhook name, text and file count; two
+  identical unrelayed posts in that window could be matched the wrong way
+  round (both are on Discord once, so nothing is lost or doubled).
+- Message mappings are kept for 30 days and at most 10,000 per channel
+  (`state.MaxAge`, `state.MaxPerChannel`; about 250 bytes each). An edit,
+  delete or reaction on an older message isn't carried, and a reply to one
+  arrives without its reference.
+- One message that keeps failing for a passing reason while hcpd and
+  Discord both answer is given up after five tries and marked `failed`.
 - HCP text longer than 2000 characters is cut for Discord.
-- The mapping table grows with every bridged message (about 250 bytes
-  each, in memory and in the snapshot); there's no pruning yet.
