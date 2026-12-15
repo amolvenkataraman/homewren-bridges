@@ -58,3 +58,63 @@ func TestSingleInstance(t *testing.T) {
 	}
 	again.Close()
 }
+
+// Tokens come from the environment or from files it names (made-up
+// values). A named file that is missing or empty, or both forms at once,
+// fails loudly; nothing falls back.
+func TestTokenFiles(t *testing.T) {
+	dir := t.TempDir()
+	cfg := filepath.Join(dir, "c.json")
+	os.WriteFile(cfg, []byte(`{"hcp_url": "http://127.0.0.1:1/v1"}`), 0o600)
+	hcpFile, dcFile := filepath.Join(dir, "hcp-token"), filepath.Join(dir, "discord-token")
+	os.WriteFile(hcpFile, []byte("hcp_bridge_from_file\n"), 0o600)
+	os.WriteFile(dcFile, []byte("discord-from-file\n"), 0o600)
+
+	t.Setenv("HCP_BRIDGE_TOKEN", "")
+	t.Setenv("DISCORD_BOT_TOKEN", "")
+	t.Setenv("HCP_BRIDGE_TOKEN_FILE", hcpFile)
+	t.Setenv("DISCORD_BOT_TOKEN_FILE", dcFile)
+	c, err := LoadConfig(cfg)
+	if err != nil || c.HCPToken != "hcp_bridge_from_file" || c.DiscordToken != "discord-from-file" {
+		t.Fatalf("from files: %q %q %v", c.HCPToken, c.DiscordToken, err)
+	}
+
+	t.Setenv("DISCORD_BOT_TOKEN_FILE", filepath.Join(dir, "missing"))
+	t.Setenv("DISCORD_BOT_TOKEN", "from-env") // must not be used instead
+	if _, err := LoadConfig(cfg); err == nil || !strings.Contains(err.Error(), "DISCORD_BOT_TOKEN") {
+		t.Fatalf("both set, file missing: %v", err)
+	}
+	t.Setenv("DISCORD_BOT_TOKEN", "")
+	if _, err := LoadConfig(cfg); err == nil || !strings.Contains(err.Error(), "DISCORD_BOT_TOKEN_FILE") {
+		t.Fatalf("missing file: %v", err)
+	}
+	empty := filepath.Join(dir, "empty")
+	os.WriteFile(empty, []byte("\n"), 0o600)
+	t.Setenv("DISCORD_BOT_TOKEN_FILE", empty)
+	if _, err := LoadConfig(cfg); err == nil || !strings.Contains(err.Error(), "empty") {
+		t.Fatalf("empty file: %v", err)
+	}
+	unreadable := filepath.Join(dir, "unreadable")
+	os.WriteFile(unreadable, []byte("x"), 0o000)
+	if f, err := os.Open(unreadable); err == nil {
+		f.Close() // running as root: can't test this one
+	} else {
+		t.Setenv("DISCORD_BOT_TOKEN_FILE", unreadable)
+		if _, err := LoadConfig(cfg); err == nil {
+			t.Fatal("an unreadable file loaded")
+		}
+	}
+	t.Setenv("DISCORD_BOT_TOKEN_FILE", dcFile)
+	t.Setenv("DISCORD_BOT_TOKEN", "from-env")
+	if _, err := LoadConfig(cfg); err == nil || !strings.Contains(err.Error(), "both") {
+		t.Fatalf("both set: %v", err)
+	}
+
+	// The environment alone still works, as before.
+	t.Setenv("HCP_BRIDGE_TOKEN_FILE", "")
+	t.Setenv("DISCORD_BOT_TOKEN_FILE", "")
+	t.Setenv("HCP_BRIDGE_TOKEN", "hcp_bridge_env")
+	if c, err := LoadConfig(cfg); err != nil || c.HCPToken != "hcp_bridge_env" || c.DiscordToken != "from-env" {
+		t.Fatalf("from the environment: %+v %v", c, err)
+	}
+}

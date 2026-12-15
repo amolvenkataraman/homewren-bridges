@@ -52,15 +52,17 @@ type Config struct {
 	MaxFileBytes   int64    `json:"max_file_bytes"`   // per file, both ways (default 10 MiB, Discord's limit)
 	WebhookName    string   `json:"webhook_name"`     // default "HCP bridge"
 
-	HCPToken     string `json:"-"` // HCP_BRIDGE_TOKEN
-	DiscordToken string `json:"-"` // DISCORD_BOT_TOKEN
+	HCPToken     string `json:"-"` // HCP_BRIDGE_TOKEN, or the file HCP_BRIDGE_TOKEN_FILE names
+	DiscordToken string `json:"-"` // DISCORD_BOT_TOKEN, or the file DISCORD_BOT_TOKEN_FILE names
 
 	// For tests.
 	HTTP       *http.Client  `json:"-"`
 	MinBackoff time.Duration `json:"-"`
 }
 
-// LoadConfig reads the JSON file and the two tokens from the environment.
+// LoadConfig reads the JSON file and the two tokens from the environment
+// (HCP_BRIDGE_TOKEN and DISCORD_BOT_TOKEN, or files named by
+// HCP_BRIDGE_TOKEN_FILE and DISCORD_BOT_TOKEN_FILE).
 func LoadConfig(path string) (Config, error) {
 	var c Config
 	b, err := os.ReadFile(path)
@@ -83,14 +85,41 @@ func LoadConfig(path string) (Config, error) {
 			c.Links[i].Owner = ""
 		}
 	}
-	c.HCPToken = os.Getenv("HCP_BRIDGE_TOKEN")
-	c.DiscordToken = os.Getenv("DISCORD_BOT_TOKEN")
+	if c.HCPToken, err = secret("HCP_BRIDGE_TOKEN"); err != nil {
+		return c, err
+	}
+	if c.DiscordToken, err = secret("DISCORD_BOT_TOKEN"); err != nil {
+		return c, err
+	}
 	return c, c.check()
+}
+
+// secret reads a token from the environment: NAME itself, or the file
+// NAME_FILE names (a systemd credential, say: %d/name). Setting both is an
+// error, and so is a named file that can't be read or is empty: a token
+// file never falls back to anything.
+func secret(name string) (string, error) {
+	v, file := os.Getenv(name), os.Getenv(name+"_FILE")
+	if file == "" {
+		return v, nil
+	}
+	if v != "" {
+		return "", fmt.Errorf("both %s and %s_FILE are set: use one", name, name)
+	}
+	b, err := os.ReadFile(file)
+	if err != nil {
+		return "", fmt.Errorf("%s_FILE: %w", name, err)
+	}
+	t := strings.TrimSpace(string(b))
+	if t == "" {
+		return "", fmt.Errorf("%s_FILE: %s is empty", name, file)
+	}
+	return t, nil
 }
 
 func (c *Config) check() error {
 	if c.HCPURL == "" || c.HCPToken == "" || c.DiscordToken == "" {
-		return errors.New("hcp_url, HCP_BRIDGE_TOKEN and DISCORD_BOT_TOKEN are required")
+		return errors.New("hcp_url, HCP_BRIDGE_TOKEN (or HCP_BRIDGE_TOKEN_FILE) and DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE) are required")
 	}
 	if c.State == "" {
 		c.State = "discord-state.json"
