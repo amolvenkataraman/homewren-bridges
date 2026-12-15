@@ -1,0 +1,17 @@
+# built binaries (build with -o into a separate folder)
+/discord/hcp-discord
+/matrix/hcp-matrix
+/loopback/hcp-loopback
+/bots/lists/lists
+*.exe
+# runtime state and secrets
+*.db
+*.sqlite
+*.journal
+state.json
+*token*
+!*token*.go
+*.pem
+*.key
+.env
+*.pid

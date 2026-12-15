@@ -1,0 +1,321 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package bridge relays between Discord and one HCP owner's portals (spec
+// §10): linked text channels are group portals, DMs with the bot are direct
+// portals. Discord users become bridged users discord/<id>, "Name
+// (Discord)"; HCP people reach a channel through its webhook under their
+// own name, and a DM as the bot (the owner plain, anyone else labelled);
+// edits, deletes, replies, reactions and files cross both ways.
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"hcp-bridges/discord/discordapi"
+	"hcp-bridges/discord/hcp"
+	"hcp-bridges/discord/state"
+)
+
+// Net is the bridge's network name in HCP.
+const Net = "discord"
+
+// Features are what this bridge carries (spec §10.1). Discord has no read
+// receipts, so `read` is not among them.
+var Features = []string{"edit", "delete", "reactions", "replies", "files"}
+
+// Link is a channel to bridge, from the config file. Its portal belongs to
+// the bridge's owner.
+type Link struct {
+	Channel string `json:"channel"`
+	Owner   string `json:"owner,omitempty"` // old format: ignored (the bridge's owner owns every portal)
+}
+
+// Config is the bridge's configuration file, plus tokens from the environment.
+type Config struct {
+	HCPURL         string   `json:"hcp_url"`         // the API base, such as https://chat.home.example/v1
+	DiscordAPI     string   `json:"discord_api"`     // default https://discord.com/api/v10
+	DiscordGateway string   `json:"discord_gateway"` // default: ask Discord
+	DiscordCDN     []string `json:"discord_cdn"`     // origins files may be fetched from
+	State          string   `json:"state"`           // the mapping file
+	Links          []Link   `json:"links"`
+	Admins         []string `json:"admins,omitempty"` // old format: ignored (only the owner gives commands)
+	MaxFileBytes   int64    `json:"max_file_bytes"`   // per file, both ways (default 10 MiB, Discord's limit)
+	WebhookName    string   `json:"webhook_name"`     // default "HCP bridge"
+
+	HCPToken     string `json:"-"` // HCP_BRIDGE_TOKEN
+	DiscordToken string `json:"-"` // DISCORD_BOT_TOKEN
+
+	// For tests.
+	HTTP       *http.Client  `json:"-"`
+	MinBackoff time.Duration `json:"-"`
+}
+
+// LoadConfig reads the JSON file and the two tokens from the environment.
+func LoadConfig(path string) (Config, error) {
+	var c Config
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return c, err
+	}
+	dec := json.NewDecoder(strings.NewReader(string(b)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&c); err != nil {
+		return c, fmt.Errorf("%s: %w", path, err)
+	}
+	// Files from the address-range model (spec §10.9) still load.
+	if len(c.Admins) > 0 {
+		log.Printf("%s: ignoring \"admins\": the bridge now serves only its owner", path)
+		c.Admins = nil
+	}
+	for i, l := range c.Links {
+		if l.Owner != "" {
+			log.Printf("%s: ignoring \"owner\" of link %s: the bridge's owner owns every portal", path, l.Channel)
+			c.Links[i].Owner = ""
+		}
+	}
+	c.HCPToken = os.Getenv("HCP_BRIDGE_TOKEN")
+	c.DiscordToken = os.Getenv("DISCORD_BOT_TOKEN")
+	return c, c.check()
+}
+
+func (c *Config) check() error {
+	if c.HCPURL == "" || c.HCPToken == "" || c.DiscordToken == "" {
+		return errors.New("hcp_url, HCP_BRIDGE_TOKEN and DISCORD_BOT_TOKEN are required")
+	}
+	if c.State == "" {
+		c.State = "discord-state.json"
+	}
+	if c.MaxFileBytes <= 0 {
+		c.MaxFileBytes = 10 << 20
+	}
+	if c.WebhookName == "" {
+		c.WebhookName = "HCP bridge"
+	}
+	if c.DiscordAPI == "" {
+		c.DiscordAPI = discordapi.DefaultAPI
+	}
+	if len(c.DiscordCDN) == 0 {
+		c.DiscordCDN = []string{"https://cdn.discordapp.com", "https://media.discordapp.net"}
+	}
+	return nil
+}
+
+// Bridge is one running bridge.
+type Bridge struct {
+	cfg  Config
+	hcp  *hcp.Client
+	dc   *discordapi.REST
+	gw   *discordapi.Gateway
+	st   *state.Store
+	log  *log.Logger
+	self hcp.Bridge
+
+	mu       sync.Mutex
+	botID    string                        // the bot's Discord user id, from READY
+	guilds   map[string]bool               // servers the bot is in
+	channels map[string]discordapi.Channel // text channels the bot can see
+	convs    map[string]*hcp.Conversation  // HCP conversations, cached
+	ready    chan struct{}
+}
+
+// New prepares a bridge; Run starts it.
+func New(cfg Config, logger *log.Logger) (*Bridge, error) {
+	if err := cfg.check(); err != nil {
+		return nil, err
+	}
+	st, err := state.Open(cfg.State)
+	if err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	rest := &discordapi.REST{Base: cfg.DiscordAPI, Token: cfg.DiscordToken, HTTP: cfg.HTTP}
+	gw := discordapi.NewGateway(rest, discordapi.BridgeIntents)
+	gw.URL, gw.Log, gw.MinBackoff = cfg.DiscordGateway, logger, cfg.MinBackoff
+	return &Bridge{
+		cfg: cfg, st: st, log: logger, dc: rest, gw: gw,
+		hcp:      &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP},
+		guilds:   map[string]bool{},
+		channels: map[string]discordapi.Channel{},
+		convs:    map[string]*hcp.Conversation{},
+		ready:    make(chan struct{}),
+	}, nil
+}
+
+// Gateway exposes the Discord session (tests read its counters).
+func (b *Bridge) Gateway() *discordapi.Gateway { return b.gw }
+
+// State exposes the mapping table.
+func (b *Bridge) State() *state.Store { return b.st }
+
+// Run bridges until ctx ends or something fatal happens.
+func (b *Bridge) Run(ctx context.Context) error {
+	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
+		return fmt.Errorf("hcp: %w", err)
+	}
+	if b.self.Net != Net {
+		return fmt.Errorf("this HCP bridge is registered for %q, not %q", b.self.Net, Net)
+	}
+	if b.self.Owner == "" {
+		return errors.New("this HCP bridge has no owner yet: an admin must name one (PATCH /admin/bridges/{id} {owner})")
+	}
+	// Other household members in the owner's channels are relayed under
+	// their own names (webhook usernames; a name prefix in DMs), §10.6.
+	if err := b.hcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": Features, "relays_household": true}, &b.self); err != nil {
+		return fmt.Errorf("hcp: declaring features: %w", err)
+	}
+	if b.st.Cursor() == 0 {
+		// Start from now: the bridge relays what's new, not the past.
+		var s struct {
+			Seq int64 `json:"seq"`
+		}
+		if err := b.hcp.Do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
+			return fmt.Errorf("hcp: %w", err)
+		}
+		if err := b.st.SetCursor(s.Seq); err != nil {
+			return err
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, 3)
+	go func() { errs <- b.gw.Run(ctx) }()
+	go func() { errs <- b.discordLoop(ctx) }()
+
+	select {
+	case <-b.ready:
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	for _, l := range b.cfg.Links {
+		if _, err := b.link(ctx, l.Channel, ""); err != nil {
+			b.log.Printf("link %s: %v", l.Channel, err)
+		}
+	}
+	go func() { errs <- b.hcpLoop(ctx) }()
+	err := <-errs
+	cancel()
+	return err
+}
+
+// errNotText: only a server's text channels become group portals.
+var errNotText = errors.New("only a server's text channels can be linked")
+
+// link makes (or finds) the group portal for a server text channel, owned
+// by the bridge's owner, and the channel's webhook. open is the bridge.open
+// it answers, if any.
+func (b *Bridge) link(ctx context.Context, channel, open string) (*state.Portal, error) {
+	if p := b.st.Portal(channel); p != nil && !p.DM {
+		return p, nil
+	}
+	ch, err := b.dc.Channel(ctx, channel)
+	if err != nil {
+		return nil, fmt.Errorf("discord channel %s: %w", channel, err)
+	}
+	if !ch.GuildText() {
+		return nil, errNotText
+	}
+	title := "#" + ch.Name
+	var conv hcp.Conversation
+	body := map[string]any{"type": "group", "title": title, "members": []string{}, "remote_id": channel}
+	if open != "" {
+		body["open"] = open
+	}
+	err = b.hcp.Do(ctx, "POST", "/bridge/conversations", "", body, &conv)
+	if err != nil {
+		return nil, err
+	}
+	p := state.Portal{Channel: channel, Guild: ch.GuildID, Name: ch.Name, Conv: conv.ID}
+	if wh, err := b.webhook(ctx, channel); err != nil {
+		b.log.Printf("no webhook for #%s (%v): HCP messages will be posted by the bot, prefixed with names", ch.Name, err)
+	} else {
+		p.WebhookID, p.WebhookToken = wh.ID, wh.Token
+	}
+	b.mu.Lock()
+	b.convs[conv.ID] = &conv
+	b.mu.Unlock()
+	return &p, b.st.PutPortal(p)
+}
+
+// webhook finds the bridge's webhook in a channel, or makes one
+// (the bot needs Manage Webhooks).
+func (b *Bridge) webhook(ctx context.Context, channel string) (discordapi.Webhook, error) {
+	whs, err := b.dc.Webhooks(ctx, channel)
+	if err == nil {
+		b.mu.Lock()
+		bot := b.botID
+		b.mu.Unlock()
+		for _, w := range whs {
+			if w.Name == b.cfg.WebhookName && w.Token != "" && w.User != nil && w.User.ID == bot {
+				return w, nil
+			}
+		}
+	}
+	return b.dc.CreateWebhook(ctx, channel, b.cfg.WebhookName)
+}
+
+func (b *Bridge) unlink(channel string) error { return b.st.RemovePortal(channel) }
+
+// conv returns a conversation, from the cache or the server.
+func (b *Bridge) conv(ctx context.Context, id string) (*hcp.Conversation, error) {
+	b.mu.Lock()
+	c := b.convs[id]
+	b.mu.Unlock()
+	if c != nil {
+		return c, nil
+	}
+	c = &hcp.Conversation{}
+	if err := b.hcp.Do(ctx, "GET", "/conversations/"+url.PathEscape(id), "", nil, c); err != nil {
+		return nil, err
+	}
+	b.mu.Lock()
+	b.convs[id] = c
+	b.mu.Unlock()
+	return c, nil
+}
+
+func (b *Bridge) forgetConv(id string) {
+	b.mu.Lock()
+	delete(b.convs, id)
+	b.mu.Unlock()
+}
+
+// addr is the bridged user for a Discord user id (spec §10.3).
+func addr(discordID string) string { return Net + "/" + discordID }
+
+// ours reports whether an HCP address is one the bridge drives: its own
+// user or a bridged user of its net.
+func (b *Bridge) ours(a string) bool {
+	a = strings.ToLower(a)
+	return strings.HasPrefix(a, Net+"/") || a == strings.ToLower(b.self.User)
+}
+
+// owner reports whether an address is the bridge's owner.
+func (b *Bridge) owner(a string) bool { return a != "" && strings.EqualFold(a, b.self.Owner) }
+
+// allowedCDN reports whether a Discord file URL may be fetched.
+func (b *Bridge) allowedCDN(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	for _, o := range b.cfg.DiscordCDN {
+		if c, err := url.Parse(o); err == nil && c.Scheme == u.Scheme && c.Host == u.Host {
+			return true
+		}
+	}
+	return false
+}

@@ -1,0 +1,463 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package state is the bridge's mapping table: which Discord channel is which
+// HCP conversation, which message is which, and which Discord user is which
+// bridged user. It lives in a JSON snapshot, written atomically, plus a
+// journal of the changes since (one JSON line each, synced), so the bridge
+// needs no database and a change costs the same however big the table is.
+package state
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+)
+
+// Portal links one Discord channel to one HCP conversation of the bridge's
+// owner: a server text channel (a group portal) or the bot's DM channel
+// with one Discord user (a direct portal).
+type Portal struct {
+	Channel      string `json:"channel"`
+	Guild        string `json:"guild,omitempty"`
+	Name         string `json:"name"`
+	Conv         string `json:"conv"`
+	WebhookID    string `json:"webhook_id,omitempty"`    // empty: post as the bot
+	WebhookToken string `json:"webhook_token,omitempty"` // a secret: the file is 0600
+	DM           bool   `json:"dm,omitempty"`            // a DM channel: the bot posts, names in front
+	User         string `json:"user,omitempty"`          // DM: the Discord user at the other end
+	Declined     bool   `json:"declined,omitempty"`      // DM: the owner declined it as a request
+}
+
+// Message links one Discord message to one HCP message.
+type Message struct {
+	Discord string `json:"discord"`
+	Channel string `json:"channel"`
+	HCP     string `json:"hcp"`
+	Conv    string `json:"conv"`
+	// Author is the bridged user who sent it from Discord; empty when an
+	// HCP person sent it and the bridge posted it to Discord.
+	Author  string   `json:"author,omitempty"`
+	Webhook bool     `json:"webhook,omitempty"` // posted through the portal's webhook
+	Reacted []string `json:"reacted,omitempty"` // emoji the bot added for HCP people
+}
+
+// User links one Discord user to their bridged HCP user.
+type User struct {
+	Discord string `json:"discord"`
+	Addr    string `json:"addr"`
+	Name    string `json:"name"`
+	Avatar  string `json:"avatar,omitempty"` // Discord avatar hash last uploaded
+}
+
+// version 2: one owner; addresses discord/<id>. Version 1 (the
+// address-range model) had portal owners and dc.<id> addresses.
+const version = 2
+
+// oldPrefix is the address range bridged users had in version 1.
+const oldPrefix = "dc."
+
+type file struct {
+	Version  int                 `json:"version"`
+	Cursor   int64               `json:"cursor"`
+	Portals  map[string]*Portal  `json:"portals"`
+	Messages map[string]*Message `json:"messages"`
+	Users    map[string]*User    `json:"users"`
+}
+
+// Store is the mapping table, safe for concurrent use.
+type Store struct {
+	path  string
+	mu    sync.Mutex
+	f     file
+	byHCP map[string]string // HCP message id → Discord message id
+	byCnv map[string]string // HCP conversation id → Discord channel id
+
+	journal  *os.File // path + ".journal": changes since the snapshot
+	jsize    int64    // its length
+	snapSize int64    // the snapshot's length when last written
+}
+
+// change is one journal line: exactly one field is set.
+type change struct {
+	Cursor        *int64   `json:"cursor,omitempty"`
+	Portal        *Portal  `json:"portal,omitempty"`
+	RemovePortal  string   `json:"remove_portal,omitempty"`
+	Message       *Message `json:"message,omitempty"`
+	DeleteMessage string   `json:"delete_message,omitempty"`
+	User          *User    `json:"user,omitempty"`
+}
+
+// minCompact is the journal size below which it is never folded into the
+// snapshot; above it, it is folded once it outgrows the snapshot, so each
+// change costs O(1) amortised.
+var minCompact int64 = 1 << 20
+
+// Open loads the snapshot and replays the journal, or starts empty if
+// there is neither.
+func Open(path string) (*Store, error) {
+	s := &Store{path: path, f: file{Version: version, Portals: map[string]*Portal{}, Messages: map[string]*Message{}, Users: map[string]*User{}}}
+	b, err := os.ReadFile(path)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	if err == nil {
+		if err := json.Unmarshal(b, &s.f); err != nil {
+			return nil, fmt.Errorf("%s: %w", path, err)
+		}
+		if s.f.Portals == nil {
+			s.f.Portals = map[string]*Portal{}
+		}
+		if s.f.Messages == nil {
+			s.f.Messages = map[string]*Message{}
+		}
+		if s.f.Users == nil {
+			s.f.Users = map[string]*User{}
+		}
+		s.snapSize = int64(len(b))
+		if s.f.Version < version {
+			s.migrate()
+			if err := s.save(); err != nil {
+				return nil, fmt.Errorf("%s: saving the new format: %w", path, err)
+			}
+		}
+	}
+	s.index()
+	if err := s.replay(); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// replay applies the journal's changes (a torn last line, from a crash
+// mid-write, is dropped) and opens it for appending.
+func (s *Store) replay() error {
+	jpath := s.path + ".journal"
+	b, err := os.ReadFile(jpath)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	// Only whole lines count: a crash can leave a partial last one.
+	good := 0
+	for {
+		i := bytes.IndexByte(b[good:], '\n')
+		if i < 0 {
+			break
+		}
+		var c change
+		if json.Unmarshal(b[good:good+i], &c) != nil {
+			break
+		}
+		s.apply(c)
+		good += i + 1
+	}
+	j, err := os.OpenFile(jpath, os.O_CREATE|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	if err := j.Truncate(int64(good)); err != nil {
+		j.Close()
+		return err
+	}
+	if _, err := j.Seek(int64(good), 0); err != nil {
+		j.Close()
+		return err
+	}
+	s.journal, s.jsize = j, int64(good)
+	return nil
+}
+
+// Close closes the journal.
+func (s *Store) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.journal == nil {
+		return nil
+	}
+	err := s.journal.Close()
+	s.journal = nil
+	return err
+}
+
+// apply makes one change in memory. Call with mu held (or while opening).
+func (s *Store) apply(c change) {
+	switch {
+	case c.Cursor != nil:
+		s.f.Cursor = *c.Cursor
+	case c.Portal != nil:
+		p := *c.Portal
+		if old := s.f.Portals[p.Channel]; old != nil {
+			delete(s.byCnv, old.Conv)
+		}
+		s.f.Portals[p.Channel] = &p
+		s.byCnv[p.Conv] = p.Channel
+	case c.RemovePortal != "":
+		p := s.f.Portals[c.RemovePortal]
+		if p == nil {
+			return
+		}
+		delete(s.f.Portals, c.RemovePortal)
+		delete(s.byCnv, p.Conv)
+		for id, m := range s.f.Messages {
+			if m.Channel == c.RemovePortal {
+				delete(s.f.Messages, id)
+				delete(s.byHCP, m.HCP)
+			}
+		}
+	case c.Message != nil:
+		m := *c.Message
+		s.f.Messages[m.Discord] = &m
+		s.byHCP[m.HCP] = m.Discord
+	case c.DeleteMessage != "":
+		if m := s.f.Messages[c.DeleteMessage]; m != nil {
+			delete(s.f.Messages, c.DeleteMessage)
+			delete(s.byHCP, m.HCP)
+		}
+	case c.User != nil:
+		u := *c.User
+		s.f.Users[u.Discord] = &u
+	}
+}
+
+// commit applies a change and makes it durable: one synced journal line,
+// and now and then a new snapshot. Call with mu held.
+func (s *Store) commit(c change) error {
+	s.apply(c)
+	if s.journal == nil {
+		return s.save()
+	}
+	b, err := json.Marshal(c)
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	if _, err := s.journal.Write(b); err != nil {
+		return err
+	}
+	if err := s.journal.Sync(); err != nil {
+		return err
+	}
+	s.jsize += int64(len(b))
+	if s.jsize > minCompact && s.jsize > s.snapSize {
+		return s.compact()
+	}
+	return nil
+}
+
+// compact writes a new snapshot and empties the journal. A crash between
+// the two only replays changes the snapshot already holds, which is
+// harmless: every change sets or removes a value.
+func (s *Store) compact() error {
+	if err := s.save(); err != nil {
+		return err
+	}
+	if err := s.journal.Truncate(0); err != nil {
+		return err
+	}
+	if _, err := s.journal.Seek(0, 0); err != nil {
+		return err
+	}
+	s.jsize = 0
+	return nil
+}
+
+// migrate moves a version 1 file to version 2 (spec §10.9): bridged users'
+// dc.<id> addresses become discord/<id>, as the server renamed them;
+// portals' owners go (unmarshalling already dropped them); webhooks,
+// conversations, messages and the cursor stay.
+func (s *Store) migrate() {
+	re := func(a string) string {
+		if strings.HasPrefix(strings.ToLower(a), oldPrefix) {
+			return "discord/" + strings.ToLower(a[len(oldPrefix):])
+		}
+		return a
+	}
+	for _, u := range s.f.Users {
+		u.Addr = re(u.Addr)
+	}
+	for _, m := range s.f.Messages {
+		m.Author = re(m.Author)
+	}
+	s.f.Version = version
+}
+
+func (s *Store) index() {
+	s.byHCP, s.byCnv = map[string]string{}, map[string]string{}
+	for id, m := range s.f.Messages {
+		s.byHCP[m.HCP] = id
+	}
+	for ch, p := range s.f.Portals {
+		s.byCnv[p.Conv] = ch
+	}
+}
+
+// save writes the snapshot atomically (temporary file, then rename). Call
+// with mu held.
+func (s *Store) save() error {
+	b, err := json.Marshal(&s.f)
+	if err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(s.path), ".state-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(0o600); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(b); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	s.snapSize = int64(len(b))
+	return os.Rename(tmp.Name(), s.path)
+}
+
+// Cursor is the last HCP event seq handled.
+func (s *Store) Cursor() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.f.Cursor
+}
+
+func (s *Store) SetCursor(seq int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if seq == s.f.Cursor {
+		return nil
+	}
+	return s.commit(change{Cursor: &seq})
+}
+
+func (s *Store) Portal(channel string) *Portal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.f.Portals[channel]; p != nil {
+		c := *p
+		return &c
+	}
+	return nil
+}
+
+func (s *Store) PortalByConv(conv string) *Portal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if ch, ok := s.byCnv[conv]; ok {
+		c := *s.f.Portals[ch]
+		return &c
+	}
+	return nil
+}
+
+func (s *Store) Portals() []Portal {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []Portal
+	for _, p := range s.f.Portals {
+		out = append(out, *p)
+	}
+	return out
+}
+
+func (s *Store) PutPortal(p Portal) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(change{Portal: &p})
+}
+
+// RemovePortal unlinks a channel; its message mappings go too.
+func (s *Store) RemovePortal(channel string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f.Portals[channel] == nil {
+		return nil
+	}
+	return s.commit(change{RemovePortal: channel})
+}
+
+// Message by Discord id.
+func (s *Store) Message(discord string) *Message {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.f.Messages[discord]; m != nil {
+		c := *m
+		c.Reacted = append([]string(nil), m.Reacted...)
+		return &c
+	}
+	return nil
+}
+
+// MessageByHCP by HCP message id.
+func (s *Store) MessageByHCP(hcp string) *Message {
+	s.mu.Lock()
+	id, ok := s.byHCP[hcp]
+	s.mu.Unlock()
+	if !ok {
+		return nil
+	}
+	return s.Message(id)
+}
+
+func (s *Store) PutMessage(m Message) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m.Reacted = append([]string(nil), m.Reacted...)
+	return s.commit(change{Message: &m})
+}
+
+func (s *Store) DeleteMessage(discord string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f.Messages[discord] == nil {
+		return nil
+	}
+	return s.commit(change{DeleteMessage: discord})
+}
+
+// LastInbound returns, per channel, the newest Discord message relayed from
+// Discord (not the bridge's own posts): where a catch-up after a restart
+// starts. Snowflakes grow with time, so the longest, then greatest, wins.
+func (s *Store) LastInbound() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := map[string]string{}
+	for id, m := range s.f.Messages {
+		if m.Author == "" {
+			continue
+		}
+		if cur := out[m.Channel]; len(id) > len(cur) || (len(id) == len(cur) && id > cur) {
+			out[m.Channel] = id
+		}
+	}
+	return out
+}
+
+func (s *Store) User(discord string) *User {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if u := s.f.Users[discord]; u != nil {
+		c := *u
+		return &c
+	}
+	return nil
+}
+
+func (s *Store) PutUser(u User) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(change{User: &u})
+}

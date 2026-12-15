@@ -1,0 +1,173 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package state
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// A version 1 file (the address-range model, made-up values) loads: dc.<id>
+// addresses become discord/<id>, portal owners go, webhooks, conversations,
+// messages and the cursor stay, and the new format is saved. Loading again
+// changes nothing.
+func TestMigrateVersion1(t *testing.T) {
+	old := `{
+ "version": 1,
+ "cursor": 4242,
+ "portals": {
+  "111111111111111111": {"channel": "111111111111111111", "guild": "222222222222222222", "name": "general",
+   "conv": "c_0001", "owner": "dave", "webhook_id": "333333333333333333", "webhook_token": "made-up-webhook-token"}
+ },
+ "messages": {
+  "444444444444444444": {"discord": "444444444444444444", "channel": "111111111111111111", "hcp": "m_0001", "conv": "c_0001", "author": "dc.555555555555555555"},
+  "666666666666666666": {"discord": "666666666666666666", "channel": "111111111111111111", "hcp": "m_0002", "conv": "c_0001", "webhook": true, "reacted": ["👍"]}
+ },
+ "users": {
+  "555555555555555555": {"discord": "555555555555555555", "addr": "dc.555555555555555555", "name": "Charlie (Discord)", "avatar": "abc"}
+ }
+}`
+	path := filepath.Join(t.TempDir(), "state.json")
+	if err := os.WriteFile(path, []byte(old), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		s, err := Open(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if s.Cursor() != 4242 {
+			t.Errorf("cursor %d", s.Cursor())
+		}
+		p := s.Portal("111111111111111111")
+		if p == nil || p.Conv != "c_0001" || p.WebhookID != "333333333333333333" || p.WebhookToken != "made-up-webhook-token" || p.Name != "general" || p.DM {
+			t.Errorf("portal %+v", p)
+		}
+		if bc := s.PortalByConv("c_0001"); bc == nil || bc.Channel != "111111111111111111" {
+			t.Errorf("portal by conv %+v", bc)
+		}
+		if u := s.User("555555555555555555"); u == nil || u.Addr != "discord/555555555555555555" || u.Name != "Charlie (Discord)" || u.Avatar != "abc" {
+			t.Errorf("user %+v", u)
+		}
+		if m := s.Message("444444444444444444"); m == nil || m.Author != "discord/555555555555555555" || m.HCP != "m_0001" {
+			t.Errorf("message %+v", m)
+		}
+		if m := s.MessageByHCP("m_0002"); m == nil || !m.Webhook || m.Author != "" || len(m.Reacted) != 1 {
+			t.Errorf("household message %+v", m)
+		}
+		b, _ := os.ReadFile(path)
+		var f struct {
+			Version int `json:"version"`
+		}
+		json.Unmarshal(b, &f)
+		if f.Version != 2 || strings.Contains(string(b), `"owner"`) || strings.Contains(string(b), "dc.") {
+			t.Errorf("saved file:\n%s", b)
+		}
+		if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+			t.Errorf("mode %v", st.Mode())
+		}
+	}
+	check()
+	before, _ := os.ReadFile(path)
+	check() // idempotent
+	if after, _ := os.ReadFile(path); string(after) != string(before) {
+		t.Error("loading the new format again rewrote it")
+	}
+}
+
+// Changes go to the journal and survive a reopen; a torn last line (a crash
+// mid-write) is dropped; a big journal is folded into the snapshot.
+func TestJournal(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.PutPortal(Portal{Channel: "1", Conv: "c_1", Name: "general"}))
+	must(s.PutPortal(Portal{Channel: "2", Conv: "c_2", Name: "games"}))
+	must(s.PutUser(User{Discord: "9", Addr: "discord/9", Name: "Judy (Discord)"}))
+	must(s.PutMessage(Message{Discord: "10", Channel: "1", HCP: "m_10", Conv: "c_1", Author: "discord/9"}))
+	must(s.PutMessage(Message{Discord: "11", Channel: "1", HCP: "m_11", Conv: "c_1", Reacted: []string{"👍"}}))
+	must(s.PutMessage(Message{Discord: "20", Channel: "2", HCP: "m_20", Conv: "c_2"}))
+	must(s.DeleteMessage("10"))
+	must(s.RemovePortal("2"))
+	must(s.SetCursor(77))
+	s.Close()
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("small changes wrote a snapshot: %v", err)
+	}
+	// A crash in the middle of the next line.
+	j, _ := os.OpenFile(path+".journal", os.O_APPEND|os.O_WRONLY, 0)
+	j.WriteString(`{"cursor":99`)
+	j.Close()
+
+	check := func(s *Store) {
+		t.Helper()
+		if s.Cursor() != 77 {
+			t.Errorf("cursor %d", s.Cursor())
+		}
+		if p := s.PortalByConv("c_1"); p == nil || p.Name != "general" {
+			t.Errorf("portal %+v", p)
+		}
+		if s.Portal("2") != nil || s.PortalByConv("c_2") != nil || s.Message("20") != nil {
+			t.Error("the removed portal or its messages came back")
+		}
+		if s.Message("10") != nil || s.MessageByHCP("m_10") != nil {
+			t.Error("the deleted message came back")
+		}
+		if m := s.MessageByHCP("m_11"); m == nil || len(m.Reacted) != 1 {
+			t.Errorf("message %+v", m)
+		}
+		if u := s.User("9"); u == nil || u.Name != "Judy (Discord)" {
+			t.Errorf("user %+v", u)
+		}
+	}
+	s, err = Open(path)
+	must(err)
+	check(s)
+	must(s.SetCursor(78)) // appends after the torn line was cut off
+	s.Close()
+	s, err = Open(path)
+	must(err)
+	if s.Cursor() != 78 {
+		t.Fatalf("cursor after the torn line: %d", s.Cursor())
+	}
+	must(s.SetCursor(77))
+
+	// Past minCompact the journal is folded into the snapshot.
+	defer func(n int64) { minCompact = n }(minCompact)
+	minCompact = 8 << 10
+	for i := 0; i < 12; i++ {
+		must(s.PutUser(User{Discord: "100", Addr: "discord/100", Name: strings.Repeat("x", 1000) + string(rune('a'+i))}))
+	}
+	must(s.PutUser(User{Discord: "100", Addr: "discord/100", Name: "Kevin (Discord)"}))
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("no snapshot after %d bytes of journal: %v", 13000, err)
+	}
+	if st, err := os.Stat(path + ".journal"); err != nil || st.Size() >= minCompact {
+		t.Fatalf("journal not compacted: %v %v", st.Size(), err)
+	}
+	s.Close()
+	s, err = Open(path)
+	must(err)
+	check(s)
+	if u := s.User("100"); u == nil || u.Name != "Kevin (Discord)" {
+		t.Errorf("user after compaction %+v", u)
+	}
+	if st, _ := os.Stat(path); st.Mode().Perm() != 0o600 {
+		t.Errorf("snapshot mode %v", st.Mode())
+	}
+	if st, _ := os.Stat(path + ".journal"); st.Mode().Perm() != 0o600 {
+		t.Errorf("journal mode %v", st.Mode())
+	}
+}

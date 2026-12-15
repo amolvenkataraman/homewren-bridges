@@ -1,0 +1,260 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+package bridge_test
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// The end-to-end tests run a real hcpd (built from ../../../hcp, or
+// $HCPD_SRC) against its own database, created and dropped with psql.
+// They need DATABASE_URL, as the hcp tests do.
+
+var (
+	hcpdBin  string
+	buildErr error
+	dbSerial atomic.Int64
+)
+
+func TestMain(m *testing.M) {
+	code := func() int {
+		if os.Getenv("DATABASE_URL") == "" {
+			return m.Run()
+		}
+		dir, err := os.MkdirTemp("", "hcpd-bin-")
+		if err != nil {
+			buildErr = err
+			return m.Run()
+		}
+		defer os.RemoveAll(dir)
+		src := os.Getenv("HCPD_SRC")
+		if src == "" {
+			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "hcp"))
+		}
+		hcpdBin = filepath.Join(dir, "hcpd")
+		cmd := exec.Command("go", "build", "-o", hcpdBin, "./cmd/hcpd")
+		cmd.Dir = src
+		if out, err := cmd.CombinedOutput(); err != nil {
+			buildErr = fmt.Errorf("building hcpd in %s: %v\n%s", src, err, out)
+		}
+		return m.Run()
+	}()
+	os.Exit(code)
+}
+
+// server is one hcpd process with its own database.
+type server struct {
+	t    *testing.T
+	base string // http://127.0.0.1:port
+	cmd  *exec.Cmd
+}
+
+func psql(t *testing.T, sql string) {
+	t.Helper()
+	u, err := url.Parse(os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/postgres"
+	out, err := exec.Command("psql", u.String(), "-v", "ON_ERROR_STOP=1", "-q", "-c", sql).CombinedOutput()
+	if err != nil {
+		t.Fatalf("psql %s: %v\n%s", sql, err, out)
+	}
+}
+
+func freePort(t *testing.T) int {
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	return l.Addr().(*net.TCPAddr).Port
+}
+
+// startHCPD starts hcpd with an admin account "alice" (password "alice-password").
+func startHCPD(t *testing.T) *server {
+	t.Helper()
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Skip("DATABASE_URL is not set")
+	}
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
+	if _, err := exec.LookPath("psql"); err != nil {
+		t.Skip("psql is needed to make the test database")
+	}
+	name := fmt.Sprintf("hcp_discord_e2e_%d_%d", os.Getpid(), dbSerial.Add(1))
+	psql(t, "DROP DATABASE IF EXISTS "+name)
+	psql(t, "CREATE DATABASE "+name)
+	t.Cleanup(func() { psql(t, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
+	u, _ := url.Parse(os.Getenv("DATABASE_URL"))
+	u.Path = "/" + name
+	port := freePort(t)
+	base := fmt.Sprintf("http://127.0.0.1:%d", port)
+	env := append(os.Environ(),
+		"DATABASE_URL="+u.String(),
+		fmt.Sprintf("HCP_LISTEN=127.0.0.1:%d", port),
+		"HCP_DATA_DIR="+t.TempDir(),
+		"HCP_PUBLIC_URL="+base,
+	)
+	admin := exec.Command(hcpdBin, "-create-admin", "alice")
+	admin.Env, admin.Stdin = env, strings.NewReader("alice-password\n")
+	if out, err := admin.CombinedOutput(); err != nil {
+		t.Fatalf("create admin: %v\n%s", err, out)
+	}
+	cmd := exec.Command(hcpdBin, "-insecure-plaintext-for-testing")
+	cmd.Env = env
+	logf, _ := os.Create(filepath.Join(t.TempDir(), "hcpd.log"))
+	cmd.Stdout, cmd.Stderr = logf, logf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s := &server{t: t, base: base, cmd: cmd}
+	t.Cleanup(func() {
+		cmd.Process.Kill() // by PID: this process only
+		cmd.Wait()
+		logf.Close()
+		if t.Failed() {
+			b, _ := os.ReadFile(logf.Name())
+			t.Logf("hcpd log:\n%s", tail(string(b), 4000))
+		}
+	})
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		res, err := http.Get(base + "/.well-known/hcp")
+		if err == nil {
+			res.Body.Close()
+			if res.StatusCode == 200 {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("hcpd didn't start: %v", err)
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	return s
+}
+
+func tail(s string, n int) string {
+	if len(s) > n {
+		return s[len(s)-n:]
+	}
+	return s
+}
+
+// person is a signed-in HCP account.
+type person struct {
+	s     *server
+	addr  string
+	token string
+}
+
+func (s *server) login(user, password string) *person {
+	p := &person{s: s, addr: user}
+	var out struct {
+		Token string `json:"token"`
+	}
+	p.must("POST", "/auth/login", map[string]string{"username": user, "password": password}, &out)
+	p.token = out.Token
+	return p
+}
+
+func (s *server) register(user string) *person {
+	(&person{s: s}).must("POST", "/auth/register", map[string]string{"username": user, "password": user + "-password", "display_name": strings.ToUpper(user[:1]) + user[1:]}, nil)
+	return s.login(user, user+"-password")
+}
+
+func (p *person) call(method, path string, in, out any) (int, error) {
+	var body io.Reader
+	if in != nil {
+		b, _ := json.Marshal(in)
+		body = bytes.NewReader(b)
+	}
+	req, _ := http.NewRequest(method, p.s.base+"/v1"+path, body)
+	if p.token != "" {
+		req.Header.Set("Authorization", "Bearer "+p.token)
+	}
+	if in != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	if res.StatusCode >= 400 {
+		return res.StatusCode, fmt.Errorf("%s %s: %d %s", method, path, res.StatusCode, b)
+	}
+	if out != nil && len(b) > 0 {
+		return res.StatusCode, json.Unmarshal(b, out)
+	}
+	return res.StatusCode, nil
+}
+
+func (p *person) must(method, path string, in, out any) {
+	p.s.t.Helper()
+	if _, err := p.call(method, path, in, out); err != nil {
+		p.s.t.Fatal(err)
+	}
+}
+
+func (p *person) upload(data []byte, ctype string) string {
+	req, _ := http.NewRequest("POST", p.s.base+"/v1/media", bytes.NewReader(data))
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	req.Header.Set("Content-Type", ctype)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		p.s.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	var f struct {
+		ID string `json:"id"`
+	}
+	json.NewDecoder(res.Body).Decode(&f)
+	if f.ID == "" {
+		p.s.t.Fatalf("upload: %d", res.StatusCode)
+	}
+	return f.ID
+}
+
+func (p *person) download(raw string) []byte {
+	req, _ := http.NewRequest("GET", raw, nil)
+	req.Header.Set("Authorization", "Bearer "+p.token)
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		p.s.t.Fatal(err)
+	}
+	defer res.Body.Close()
+	b, _ := io.ReadAll(res.Body)
+	if res.StatusCode != 200 {
+		p.s.t.Fatalf("download %s: %d", raw, res.StatusCode)
+	}
+	return b
+}
+
+// waitFor polls until ok or fails after 10 s.
+func waitFor(t *testing.T, what string, ok func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for !ok() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", what)
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+}
