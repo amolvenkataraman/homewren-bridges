@@ -33,6 +33,9 @@ type REST struct {
 	Base  string // DefaultAPI, or a test server
 	Token string // the bot token, without "Bot "
 	HTTP  *http.Client
+	// RetryWait is the first wait before trying a request again after a
+	// server error or no answer (default one second); it doubles.
+	RetryWait time.Duration
 
 	mu          sync.Mutex
 	buckets     map[string]*bucket // by route key
@@ -125,6 +128,13 @@ func (r *REST) client() *http.Client {
 		return r.HTTP
 	}
 	return defaultHTTP
+}
+
+func (r *REST) retryWait() time.Duration {
+	if r.RetryWait > 0 {
+		return r.RetryWait
+	}
+	return time.Second
 }
 
 func (r *REST) base() string {
@@ -264,7 +274,7 @@ func (r *REST) do(ctx context.Context, method, path string, auth bool, in any, f
 				return ctx.Err()
 			}
 			if mode == retryAll && attempt < 3 {
-				if sleep(ctx, time.Second<<attempt) != nil {
+				if sleep(ctx, r.retryWait()<<attempt) != nil {
 					return ctx.Err()
 				}
 				continue
@@ -297,7 +307,7 @@ func (r *REST) do(ctx context.Context, method, path string, auth bool, in any, f
 			continue
 		}
 		if res.StatusCode >= 500 && attempt < 3 && mode == retryAll {
-			if sleep(ctx, time.Second<<attempt) != nil {
+			if sleep(ctx, r.retryWait()<<attempt) != nil {
 				return ctx.Err()
 			}
 			continue

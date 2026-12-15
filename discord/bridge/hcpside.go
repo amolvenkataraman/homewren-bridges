@@ -5,6 +5,7 @@ package bridge
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/url"
 	"slices"
@@ -18,7 +19,11 @@ import (
 )
 
 // hcpLoop follows the HCP event feed (spec §10.8), saving the cursor after
-// each batch.
+// each batch. An event that fails transiently (Discord or hcpd down, a 5xx)
+// holds up the batch: it is tried again with backoff (persist) and the
+// cursor stays put, so a crash meanwhile replays it. If both services
+// answer and it still fails, it is given up, and a message is marked
+// failed at home.
 func (b *Bridge) hcpLoop(ctx context.Context) error {
 	for {
 		after := b.st.Cursor()
@@ -37,11 +42,17 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 			continue
 		}
 		for _, ev := range evs {
-			if err := b.onHCP(ctx, ev); err != nil {
+			what := fmt.Sprintf("hcp %s %d", ev.Type, ev.Seq)
+			err := b.persist(ctx, what, func() error { return b.onHCP(ctx, ev) })
+			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
-				b.log.Printf("hcp %s %d: %v", ev.Type, ev.Seq, err)
+				b.log.Printf("%s: %v", what, err)
+				var g *gaveUp
+				if errors.As(err, &g) && ev.Type == "msg.new" {
+					b.gaveUpOn(ctx, ev, err)
+				}
 			}
 		}
 		if next > after {
@@ -171,23 +182,82 @@ func (b *Bridge) echo(m *hcp.Message) bool {
 	return b.ours(m.From.Addr) || (m.Origin != nil && m.Origin.Net == Net)
 }
 
-// toDiscord posts an HCP person's message to the linked channel.
+// gaveUpOn marks a message failed at home after persist gave up on it.
+func (b *Bridge) gaveUpOn(ctx context.Context, ev hcp.Event, err error) {
+	var m hcp.Message
+	if json.Unmarshal(ev.Data, &m) != nil || b.st.PortalByConv(ev.ConvID()) == nil || b.echo(&m) || m.Deleted {
+		return
+	}
+	if b.st.MessageByHCP(m.ID) != nil {
+		return // it did go out
+	}
+	if serr := b.status(ctx, m.ID, "failed", reasonFor(err)); serr != nil {
+		b.log.Printf("status of %s: %v", m.ID, serr)
+	}
+}
+
+// failure is a reason for a failed status, to show at home as it is.
+type failure string
+
+func (f failure) Error() string { return string(f) }
+
+// reasonFor is what a failed status says about an error.
+func reasonFor(err error) string {
+	var f failure
+	var de *discordapi.Error
+	var dn *discordapi.NetError
+	switch {
+	case errors.As(err, &f):
+		return string(f)
+	case errors.As(err, &de) || errors.As(err, &dn):
+		return "Discord: " + err.Error()
+	}
+	return err.Error()
+}
+
+// toDiscord posts an HCP person's message to the linked channel and
+// reports the outcome (msg.status). A transient failure (Discord or hcpd
+// down, a 5xx) reports nothing and returns the error, for the caller to
+// try again; anything else is reported as failed.
 func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hcp.Message) error {
 	if b.st.MessageByHCP(m.ID) != nil {
-		return nil // relayed before a restart
+		// Relayed already: the event is replayed after a crash or a failed
+		// status, so the status may be missing. Saying sent again is harmless.
+		return b.status(ctx, m.ID, "sent", "")
 	}
-	content, err := b.compose(ctx, m)
+	failed, err := b.post(ctx, p, m)
 	if err != nil {
+		if ctx.Err() != nil || transient(err) {
+			return err
+		}
+		if serr := b.status(ctx, m.ID, "failed", reasonFor(err)); serr != nil {
+			return serr // tried again: the post fails the same way, then this
+		}
 		return err
 	}
+	if len(failed) > 0 {
+		return b.status(ctx, m.ID, "failed", strings.Join(failed, "; "))
+	}
+	return b.status(ctx, m.ID, "sent", "")
+}
+
+// post sends an HCP message to Discord and records the mapping. failed
+// lists files that couldn't go.
+func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (failed []string, err error) {
+	content, err := b.compose(ctx, m)
+	if err != nil {
+		return nil, err
+	}
 	var files []discordapi.File
-	var failed []string
 	for _, f := range m.Files {
 		if f.Size > b.cfg.MaxFileBytes {
 			failed = append(failed, f.Name+" is too large for Discord")
 			continue
 		}
 		data, ctype, err := b.hcp.Download(ctx, f.URL, b.cfg.MaxFileBytes)
+		if transient(err) || ctx.Err() != nil {
+			return nil, err // hcpd is down: try the whole message again
+		}
 		if err != nil {
 			failed = append(failed, f.Name+": "+err.Error())
 			continue
@@ -199,11 +269,11 @@ func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hcp.Message)
 		files = append(files, discordapi.File{Name: name, Type: f.Mime, Data: data})
 	}
 	if strings.TrimSpace(content) == "" && len(files) == 0 {
-		return b.status(ctx, m.ID, "failed", strings.Join(append(failed, "nothing Discord can show"), "; "))
+		return nil, failure(strings.Join(append(failed, "nothing Discord can show"), "; "))
 	}
 	c, err := b.conv(ctx, p.Conv)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	name := c.Name(m.From.Addr)
 	if name == m.From.Addr {
@@ -223,19 +293,15 @@ func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hcp.Message)
 		dm, err = b.dc.CreateMessage(ctx, p.Channel, send)
 	}
 	if discordapi.IsCode(err, discordapi.CodeCannotDM) {
-		return b.status(ctx, m.ID, "failed", p.Name+" doesn't accept direct messages from the bot on Discord")
+		return nil, failure(p.Name + " doesn't accept direct messages from the bot on Discord")
 	}
 	if err != nil {
-		b.status(ctx, m.ID, "failed", "Discord: "+err.Error())
-		return err
+		return nil, err
 	}
 	if err := b.st.PutMessage(state.Message{Discord: dm.ID, Channel: p.Channel, HCP: m.ID, Conv: p.Conv, Webhook: p.WebhookID != "" && !p.DM}); err != nil {
-		return err
+		return nil, err
 	}
-	if len(failed) > 0 {
-		return b.status(ctx, m.ID, "failed", strings.Join(failed, "; "))
-	}
-	return b.status(ctx, m.ID, "sent", "")
+	return failed, nil
 }
 
 func (b *Bridge) status(ctx context.Context, msg, status, reason string) error {

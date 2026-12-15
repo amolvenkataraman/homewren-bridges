@@ -118,3 +118,74 @@ func TestStartBeforeHCPD(t *testing.T) {
 		t.Fatalf("a refused token: %v", err)
 	}
 }
+
+// HCP → Discord when Discord fails: transient failures (5xx, no answer)
+// hold the message and those after it, in order, and the cursor stays put
+// across a restart; a failure for good is reported; and one message that
+// keeps failing while Discord otherwise answers is given up and marked
+// failed, without blocking the rest.
+func TestDiscordFailures(t *testing.T) {
+	shortRetries(t)
+	r := newRig(t)
+	general := r.fake.AddChannel("general")
+	r.cfg.Links = []bridge.Link{{Channel: general.ID}}
+	r.start()
+	var portal *conv
+	waitFor(t, "the #general portal", func() bool { portal = r.alice.findConv("#general"); return portal != nil })
+	say := func(txn, text string) msg {
+		var m msg
+		r.alice.must("POST", "/conversations/"+portal.ID+"/messages", map[string]any{"txn": txn, "type": "msg.text", "body": map[string]string{"text": text}}, &m)
+		return m
+	}
+	onDiscord := func() []string {
+		var got []string
+		for _, dm := range r.fake.Messages(general.ID) {
+			got = append(got, dm.Content)
+		}
+		return got
+	}
+	waitStatus := func(m msg, want string) string {
+		t.Helper()
+		var status, reason string
+		waitFor(t, "status "+want+" of "+m.text(), func() bool { status, reason = r.alice.statusOf(m.ID); return status == want })
+		return reason
+	}
+
+	// Discord's REST API is down (the Gateway stays up): resets, then 503s.
+	r.fake.Fail("", 1000, 0)
+	m1 := say("t1", "one")
+	m2 := say("t2", "two")
+	waitFor(t, "a few failed tries", func() bool { return r.fake.Failed() >= 8 })
+	r.fake.Fail("", 1000, 503)
+	failedBefore := r.fake.Failed()
+	waitFor(t, "a few more", func() bool { return r.fake.Failed() >= failedBefore+8 })
+	if s, _ := r.alice.statusOf(m1.ID); s != "" {
+		t.Fatalf("status %q during an outage", s)
+	}
+	// A restart while Discord is down: the cursor didn't move past "one".
+	r.stop()
+	r.fake.Fail("", 0, 0)
+	r.start()
+	waitFor(t, "both messages, in order", func() bool { return strings.Join(onDiscord(), "|") == "one|two" })
+	waitStatus(m1, "sent")
+	waitStatus(m2, "sent")
+
+	// A refusal for good (400) is reported at once.
+	r.fake.Fail("POST /webhooks/", 1, 400)
+	m3 := say("t3", "refused")
+	if reason := waitStatus(m3, "failed"); !strings.Contains(reason, "Discord") {
+		t.Fatalf("reason %q", reason)
+	}
+
+	// One message keeps getting 500s while Discord otherwise answers: given
+	// up and marked failed; the next goes through.
+	r.fake.Fail("POST /webhooks/", 1000, 500)
+	m4 := say("t4", "poison")
+	waitStatus(m4, "failed")
+	r.fake.Fail("POST /webhooks/", 0, 0)
+	m5 := say("t5", "after the poison")
+	waitStatus(m5, "sent")
+	if got := strings.Join(onDiscord(), "|"); got != "one|two|after the poison" {
+		t.Fatalf("on Discord: %s", got)
+	}
+}

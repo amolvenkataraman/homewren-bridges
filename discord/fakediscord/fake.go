@@ -63,12 +63,23 @@ type Fake struct {
 	identifies int
 	resumes    int
 	limits     map[string]int // route prefix → 429s still to give
+	fails      []failRule
+	failed     int
 	posts      []Post
 	intents    int
 	users      map[string]discordapi.User
 	members    map[string]bool               // user id → in the guild
 	closed     map[string]bool               // user id → refuses the bot's DMs
 	dms        map[string]discordapi.Channel // user id → the bot's DM channel with them
+}
+
+// failRule makes requests fail: n more of those whose "METHOD /path"
+// starts with prefix answer status, or get the connection closed with no
+// answer when status is 0.
+type failRule struct {
+	prefix string
+	n      int
+	status int
 }
 
 type frame struct {
@@ -427,6 +438,27 @@ func (f *Fake) RateLimit(prefix string, n int) {
 	f.mu.Unlock()
 }
 
+// Fail makes the next n REST requests whose "METHOD /path" (after
+// /api/v10) starts with prefix fail: with this HTTP status, or, with
+// status 0, by closing the connection without an answer (a reset). An
+// empty prefix takes Discord's whole REST API down (the Gateway stays).
+// Fail(prefix, 0, 0) ends it.
+func (f *Fake) Fail(prefix string, n, status int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.fails = slices.DeleteFunc(f.fails, func(r failRule) bool { return r.prefix == prefix })
+	if n > 0 {
+		f.fails = append(f.fails, failRule{prefix, n, status})
+	}
+}
+
+// Failed reports how many requests Fail has failed so far.
+func (f *Fake) Failed() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failed
+}
+
 // Kick drops the bot's connection the way a network blip would (resumable).
 func (f *Fake) Kick() {
 	f.mu.Lock()
@@ -623,6 +655,24 @@ func (f *Fake) limit(h http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		key := r.Method + " " + strings.TrimPrefix(r.URL.Path, "/api/v10")
 		f.mu.Lock()
+		for i, rule := range f.fails {
+			if rule.n > 0 && strings.HasPrefix(key, rule.prefix) {
+				f.fails[i].n--
+				f.failed++
+				f.mu.Unlock()
+				if rule.status == 0 {
+					if hj, ok := w.(http.Hijacker); ok {
+						if c, _, err := hj.Hijack(); err == nil {
+							c.Close()
+							return
+						}
+					}
+					panic(http.ErrAbortHandler)
+				}
+				fail(w, rule.status, 0, http.StatusText(rule.status))
+				return
+			}
+		}
 		for p, n := range f.limits {
 			if n > 0 && strings.HasPrefix(key, p) {
 				f.limits[p] = n - 1

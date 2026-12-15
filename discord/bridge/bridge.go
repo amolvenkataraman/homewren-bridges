@@ -140,7 +140,7 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	rest := &discordapi.REST{Base: cfg.DiscordAPI, Token: cfg.DiscordToken, HTTP: cfg.HTTP}
+	rest := &discordapi.REST{Base: cfg.DiscordAPI, Token: cfg.DiscordToken, HTTP: cfg.HTTP, RetryWait: cfg.MinBackoff}
 	gw := discordapi.NewGateway(rest, discordapi.BridgeIntents)
 	gw.URL, gw.Log, gw.MinBackoff = cfg.DiscordGateway, logger, cfg.MinBackoff
 	return &Bridge{
