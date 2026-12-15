@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -43,6 +44,35 @@ func IsCode(err error, code string) bool {
 	return errors.As(err, &e) && e.Code == code
 }
 
+// Timeouts for talking to hcpd. Connecting and the TLS handshake are
+// bounded by the transport (NewHTTPClient); each request by its context:
+// an ordinary call gets RequestTimeout, an upload or a download
+// TransferTimeout, and the event long-poll only its own timeout plus
+// PollMargin.
+var (
+	RequestTimeout  = time.Minute
+	TransferTimeout = 5 * time.Minute
+	PollMargin      = 20 * time.Second
+)
+
+// NewHTTPClient is an HTTP client for hcpd with bounded connects and TLS
+// handshakes. It has no overall or response-header timeout, which would cut
+// the event long-poll short: Client bounds each request instead.
+func NewHTTPClient() *http.Client {
+	d := &net.Dialer{Timeout: 10 * time.Second, KeepAlive: 30 * time.Second}
+	return &http.Client{Transport: &http.Transport{
+		Proxy:                 http.ProxyFromEnvironment,
+		DialContext:           d.DialContext,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: time.Second,
+		IdleConnTimeout:       90 * time.Second,
+		MaxIdleConnsPerHost:   8,
+		ForceAttemptHTTP2:     true,
+	}}
+}
+
+var defaultHTTP = NewHTTPClient()
+
 // retry5xx is the first wait before trying a request that got a server
 // error again; it doubles each time (three tries more).
 var retry5xx = 500 * time.Millisecond
@@ -51,7 +81,7 @@ func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
 		return c.HTTP
 	}
-	return http.DefaultClient
+	return defaultHTTP
 }
 
 // Do sends a JSON request, acting as actAs when it is set, and decodes the
@@ -65,17 +95,19 @@ func (c *Client) Do(ctx context.Context, method, path, actAs string, in, out any
 			return err
 		}
 	}
-	return c.do(ctx, method, path, actAs, "application/json", body, out)
+	return c.do(ctx, method, path, actAs, "application/json", body, out, RequestTimeout)
 }
 
-func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body []byte, out any) error {
+func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body []byte, out any, timeout time.Duration) error {
 	for attempt := 0; ; attempt++ {
 		var rd io.Reader
 		if body != nil {
 			rd = bytes.NewReader(body)
 		}
-		req, err := http.NewRequestWithContext(ctx, method, c.Base+path, rd)
+		rctx, cancel := context.WithTimeout(ctx, timeout)
+		req, err := http.NewRequestWithContext(rctx, method, c.Base+path, rd)
 		if err != nil {
+			cancel()
 			return err
 		}
 		req.Header.Set("Authorization", "Bearer "+c.Token)
@@ -87,10 +119,12 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 		}
 		res, err := c.http().Do(req)
 		if err != nil {
+			cancel()
 			return err
 		}
 		b, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
 		res.Body.Close()
+		cancel()
 		if err != nil {
 			return err
 		}
@@ -145,7 +179,7 @@ func (c *Client) Upload(ctx context.Context, data []byte, ctype string) (File, e
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
-	err := c.do(ctx, "POST", "/media", "", ctype, data, &f)
+	err := c.do(ctx, "POST", "/media", "", ctype, data, &f, TransferTimeout)
 	return f, err
 }
 
@@ -160,6 +194,8 @@ func (c *Client) Download(ctx context.Context, raw string, max int64) ([]byte, s
 	if u.Scheme != base.Scheme || u.Host != base.Host {
 		return nil, "", fmt.Errorf("refusing to fetch %s: not the HCP server", u.Host)
 	}
+	ctx, cancel := context.WithTimeout(ctx, TransferTimeout)
+	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
 		return nil, "", err
@@ -189,7 +225,8 @@ func (c *Client) Events(ctx context.Context, after int64, timeout int) (int64, [
 		Next   int64   `json:"next"`
 		Events []Event `json:"events"`
 	}
-	err := c.Do(ctx, "GET", fmt.Sprintf("/events?after=%d&timeout=%d", after, timeout), "", nil, &r)
+	err := c.do(ctx, "GET", fmt.Sprintf("/events?after=%d&timeout=%d", after, timeout), "", "", nil, &r,
+		time.Duration(timeout)*time.Second+PollMargin)
 	return r.Next, r.Events, err
 }
 

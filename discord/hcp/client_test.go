@@ -49,3 +49,47 @@ func TestRetryServerErrors(t *testing.T) {
 		t.Fatalf("400 not tried again: %v, %d calls", err, calls.Load())
 	}
 }
+
+// An ordinary request that hangs is cut off after RequestTimeout; the event
+// long-poll may take its own timeout (plus a margin), even when that is
+// longer.
+func TestRequestTimeouts(t *testing.T) {
+	defer func(r, m time.Duration) { RequestTimeout, PollMargin = r, m }(RequestTimeout, PollMargin)
+	RequestTimeout, PollMargin = 200*time.Millisecond, 500*time.Millisecond
+	retry5xx = time.Millisecond
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(1200 * time.Millisecond):
+		case <-r.Context().Done():
+			return
+		}
+		w.Write([]byte(`{"next":7,"events":[]}`))
+	}))
+	defer srv.Close()
+	c := &Client{Base: srv.URL, Token: "t"}
+	start := time.Now()
+	if err := c.Do(context.Background(), "GET", "/bridge", "", nil, nil); err == nil {
+		t.Fatal("a hanging request succeeded")
+	}
+	if time.Since(start) > 1100*time.Millisecond {
+		t.Fatalf("a hanging request took %v", time.Since(start))
+	}
+	next, _, err := c.Events(context.Background(), 0, 1)
+	if err != nil || next != 7 {
+		t.Fatalf("long-poll longer than RequestTimeout: %v %d", err, next)
+	}
+}
+
+// The default clients bound connects and TLS handshakes; Discord's also
+// bounds headers and whole requests. hcpd's has no overall timeout (the
+// long-poll).
+func TestDefaultClient(t *testing.T) {
+	c := NewHTTPClient()
+	tr := c.Transport.(*http.Transport)
+	if c.Timeout != 0 || tr.ResponseHeaderTimeout != 0 || tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil {
+		t.Fatalf("hcpd client %+v", c)
+	}
+	if (&Client{}).http() == http.DefaultClient {
+		t.Fatal("http.DefaultClient used")
+	}
+}
