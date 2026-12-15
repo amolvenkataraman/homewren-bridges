@@ -62,6 +62,35 @@ func IsNotFound(err error) bool {
 	return errors.As(err, &e) && e.Status == 404
 }
 
+// NetError is a request Discord didn't answer: the connection was refused
+// or reset, or it timed out.
+type NetError struct{ Err error }
+
+func (e *NetError) Error() string { return "discord unreachable: " + e.Err.Error() }
+func (e *NetError) Unwrap() error { return e.Err }
+
+// Transient reports an error worth trying again later: Discord didn't
+// answer, or answered with a server error or a rate limit.
+func Transient(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status >= 500 || e.Status == 429
+	}
+	var ne *NetError
+	return errors.As(err, &ne)
+}
+
+// retryMode says which failures Do tries again itself.
+type retryMode int
+
+const (
+	retryAll  retryMode = iota // 429, 5xx and no answer, a few times
+	retryNone                  // nothing (rate limits are still waited out first)
+)
+
 // IsCode reports a Discord error with this JSON code.
 func IsCode(err error, code int) bool {
 	var e *Error
@@ -166,6 +195,10 @@ func routeKey(method, path string) string {
 // Do sends one request and decodes the answer into out, waiting out rate
 // limits and retrying on 429 and 5xx (a few times).
 func (r *REST) Do(ctx context.Context, method, path string, auth bool, in any, files []File, out any) error {
+	return r.do(ctx, method, path, auth, in, files, out, retryAll)
+}
+
+func (r *REST) do(ctx context.Context, method, path string, auth bool, in any, files []File, out any, mode retryMode) error {
 	var body []byte
 	ctype := ""
 	if len(files) > 0 {
@@ -221,22 +254,25 @@ func (r *REST) Do(ctx context.Context, method, path string, auth bool, in any, f
 			req.Header.Set("Content-Type", ctype)
 		}
 		res, err := r.client().Do(req)
+		var b []byte
+		if err == nil {
+			b, err = io.ReadAll(io.LimitReader(res.Body, 16<<20))
+			res.Body.Close()
+		}
 		if err != nil {
-			if attempt < 3 {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if mode == retryAll && attempt < 3 {
 				if sleep(ctx, time.Second<<attempt) != nil {
 					return ctx.Err()
 				}
 				continue
 			}
-			return err
-		}
-		b, err := io.ReadAll(io.LimitReader(res.Body, 16<<20))
-		res.Body.Close()
-		if err != nil {
-			return err
+			return &NetError{err}
 		}
 		r.learn(route, res.Header)
-		if res.StatusCode == 429 && attempt < 6 {
+		if res.StatusCode == 429 && attempt < 6 && mode != retryNone {
 			var rl struct {
 				RetryAfter float64 `json:"retry_after"`
 				Global     bool    `json:"global"`
@@ -260,7 +296,7 @@ func (r *REST) Do(ctx context.Context, method, path string, auth bool, in any, f
 			}
 			continue
 		}
-		if res.StatusCode >= 500 && attempt < 3 {
+		if res.StatusCode >= 500 && attempt < 3 && mode == retryAll {
 			if sleep(ctx, time.Second<<attempt) != nil {
 				return ctx.Err()
 			}
@@ -312,6 +348,14 @@ func (r *REST) GatewayURL(ctx context.Context) (string, error) {
 	}
 	err := r.Do(ctx, "GET", "/gateway/bot", true, nil, nil, &g)
 	return g.URL, err
+}
+
+// Ping asks Discord once whether it answers (GET /gateway/bot), without
+// retrying.
+func (r *REST) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	return r.do(ctx, "GET", "/gateway/bot", true, nil, nil, nil, retryNone)
 }
 
 func (r *REST) Channel(ctx context.Context, id string) (Channel, error) {
@@ -429,15 +473,15 @@ func (r *REST) Download(ctx context.Context, raw string, max int64) ([]byte, str
 	req.Header.Set("User-Agent", UserAgent)
 	res, err := r.client().Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", &NetError{err}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return nil, "", fmt.Errorf("download: HTTP %d", res.StatusCode)
+		return nil, "", &Error{Status: res.StatusCode, Message: "download: " + res.Status}
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, max+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", &NetError{err}
 	}
 	if int64(len(b)) > max {
 		return nil, "", fmt.Errorf("file over %d bytes", max)

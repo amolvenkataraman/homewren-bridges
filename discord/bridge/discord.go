@@ -16,14 +16,21 @@ import (
 	"hcp-bridges/discord/state"
 )
 
-// discordLoop handles Gateway dispatches one at a time, in order.
+// discordLoop handles Gateway dispatches one at a time, in order. A
+// dispatch that fails because hcpd (or Discord) is down is tried again
+// until it goes through (persist), so nothing is dropped during an outage:
+// later dispatches wait in the Gateway's queue (1024 of them); once that is
+// full the Gateway stops reading, and Discord replays what was missed when
+// the session resumes. If Discord won't resume it, the new session's
+// catch-up fetches the messages after the last one relayed.
 func (b *Bridge) discordLoop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
 		case d := <-b.gw.Events:
-			if err := b.onDiscord(ctx, d); err != nil {
+			err := b.persist(ctx, "discord "+d.Type, func() error { return b.onDiscord(ctx, d) })
+			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -127,8 +134,15 @@ func (b *Bridge) catchUp(ctx context.Context) {
 				b.log.Printf("catch-up of %s stopped after %d messages; older ones in the gap are not bridged", p.Channel, n)
 				break
 			}
-			ms, err := b.dc.MessagesAfter(ctx, p.Channel, after)
+			var ms []discordapi.Message
+			err := b.persist(ctx, "catch-up of "+p.Channel, func() (err error) {
+				ms, err = b.dc.MessagesAfter(ctx, p.Channel, after)
+				return err
+			})
 			if err != nil {
+				if ctx.Err() != nil {
+					return
+				}
 				b.log.Printf("catch-up of %s: %v", p.Channel, err)
 				break
 			}
@@ -137,7 +151,8 @@ func (b *Bridge) catchUp(ctx context.Context) {
 				if m.GuildID == "" {
 					m.GuildID = p.Guild
 				}
-				if err := b.fromDiscord(ctx, m); err != nil {
+				err := b.persist(ctx, "catch-up of "+p.Channel+", message "+m.ID, func() error { return b.fromDiscord(ctx, m) })
+				if err != nil {
 					if ctx.Err() != nil {
 						return
 					}

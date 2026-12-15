@@ -60,6 +60,8 @@ type server struct {
 	t    *testing.T
 	base string // http://127.0.0.1:port
 	cmd  *exec.Cmd
+	env  []string
+	logf *os.File
 }
 
 func psql(t *testing.T, sql string) {
@@ -115,30 +117,38 @@ func startHCPD(t *testing.T) *server {
 	if out, err := admin.CombinedOutput(); err != nil {
 		t.Fatalf("create admin: %v\n%s", err, out)
 	}
-	cmd := exec.Command(hcpdBin, "-insecure-plaintext-for-testing")
-	cmd.Env = env
 	logf, _ := os.Create(filepath.Join(t.TempDir(), "hcpd.log"))
-	cmd.Stdout, cmd.Stderr = logf, logf
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	s := &server{t: t, base: base, cmd: cmd}
+	s := &server{t: t, base: base, env: env, logf: logf}
 	t.Cleanup(func() {
-		cmd.Process.Kill() // by PID: this process only
-		cmd.Wait()
+		s.kill()
 		logf.Close()
 		if t.Failed() {
 			b, _ := os.ReadFile(logf.Name())
 			t.Logf("hcpd log:\n%s", tail(string(b), 4000))
 		}
 	})
+	s.launch()
+	return s
+}
+
+// launch starts hcpd (again) and waits until it answers.
+func (s *server) launch() {
+	t := s.t
+	t.Helper()
+	cmd := exec.Command(hcpdBin, "-insecure-plaintext-for-testing")
+	cmd.Env = s.env
+	cmd.Stdout, cmd.Stderr = s.logf, s.logf
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	s.cmd = cmd
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		res, err := http.Get(base + "/.well-known/hcp")
+		res, err := http.Get(s.base + "/.well-known/hcp")
 		if err == nil {
 			res.Body.Close()
 			if res.StatusCode == 200 {
-				break
+				return
 			}
 		}
 		if time.Now().After(deadline) {
@@ -146,7 +156,17 @@ func startHCPD(t *testing.T) *server {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	return s
+}
+
+// kill stops hcpd, by PID: this process only. Its database stays, so
+// launch can start it again (an outage).
+func (s *server) kill() {
+	if s.cmd == nil {
+		return
+	}
+	s.cmd.Process.Kill()
+	s.cmd.Wait()
+	s.cmd = nil
 }
 
 func tail(s string, n int) string {

@@ -3,7 +3,7 @@
 // Package hcp is a small client for the HCP client API as a bridge uses it
 // (spec §7, §8, §10): a bearer token, HCP-Act-As, the event feed, uploads
 // and the /bridge endpoints. It retries rate_limited answers after
-// retry_after.
+// retry_after, and server errors and unanswered requests with backoff.
 package hcp
 
 import (
@@ -73,9 +73,66 @@ func NewHTTPClient() *http.Client {
 
 var defaultHTTP = NewHTTPClient()
 
-// retry5xx is the first wait before trying a request that got a server
-// error again; it doubles each time (three tries more).
-var retry5xx = 500 * time.Millisecond
+// A request that hcpd didn't answer (a refused or reset connection, a
+// timeout) or answered with a server error is tried again Retries times:
+// first after RetryWait, doubling up to RetryCap, about 25 s in all. After
+// that the error goes to the caller, which knows whether to wait longer
+// (Transient).
+var (
+	RetryWait = 500 * time.Millisecond
+	RetryCap  = 8 * time.Second
+	Retries   = 6
+)
+
+func retryWait(attempt int) time.Duration {
+	d := RetryWait << attempt
+	if d > RetryCap || d <= 0 {
+		d = RetryCap
+	}
+	return d
+}
+
+// NetError is a request hcpd didn't answer: the connection was refused or
+// reset, or it timed out.
+type NetError struct{ Err error }
+
+func (e *NetError) Error() string { return "hcp unreachable: " + e.Err.Error() }
+func (e *NetError) Unwrap() error { return e.Err }
+
+// Transient reports an error worth trying again later: hcpd didn't answer,
+// or answered with a server error or rate_limited.
+func Transient(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	var e *Error
+	if errors.As(err, &e) {
+		return e.Status >= 500 || e.Status == 429 || e.Code == "rate_limited"
+	}
+	var ne *NetError
+	return errors.As(err, &ne)
+}
+
+// Ping asks hcpd once whether it answers (GET /bridge), without retrying.
+func (c *Client) Ping(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, "GET", c.Base+"/bridge", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.Token)
+	res, err := c.http().Do(req)
+	if err != nil {
+		return &NetError{err}
+	}
+	io.Copy(io.Discard, io.LimitReader(res.Body, 1<<20))
+	res.Body.Close()
+	if res.StatusCode >= 500 {
+		return &Error{Status: res.StatusCode, Code: "internal", Message: res.Status}
+	}
+	return nil
+}
 
 func (c *Client) http() *http.Client {
 	if c.HTTP != nil {
@@ -86,7 +143,8 @@ func (c *Client) http() *http.Client {
 
 // Do sends a JSON request, acting as actAs when it is set, and decodes the
 // answer into out. On rate_limited it waits retry_after and tries again;
-// on a server error (5xx) it tries again after a short wait, three times.
+// on a server error (5xx) or no answer at all it tries again with capped
+// backoff (Retries times).
 func (c *Client) Do(ctx context.Context, method, path, actAs string, in, out any) error {
 	var body []byte
 	if in != nil {
@@ -118,15 +176,26 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 			req.Header.Set("HCP-Act-As", actAs)
 		}
 		res, err := c.http().Do(req)
-		if err != nil {
-			cancel()
-			return err
+		var b []byte
+		if err == nil {
+			b, err = io.ReadAll(io.LimitReader(res.Body, 64<<20))
+			res.Body.Close()
 		}
-		b, err := io.ReadAll(io.LimitReader(res.Body, 64<<20))
-		res.Body.Close()
 		cancel()
 		if err != nil {
-			return err
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			// No answer (refused, reset, timed out): try again, as for a
+			// server error below. Writes are idempotent, so a request that
+			// did arrive is harmless to repeat.
+			if attempt < Retries {
+				if sleep(ctx, retryWait(attempt)) != nil {
+					return ctx.Err()
+				}
+				continue
+			}
+			return &NetError{err}
 		}
 		if res.StatusCode >= 400 {
 			var eb struct {
@@ -156,13 +225,11 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 			// A server error (a lost race in the database, a restart behind
 			// a proxy) is tried again a few times: every write the bridge
 			// makes is idempotent (a txn, or a PUT), so a repeat is harmless.
-			if res.StatusCode >= 500 && attempt < 3 {
-				select {
-				case <-time.After(retry5xx << attempt):
-					continue
-				case <-ctx.Done():
+			if res.StatusCode >= 500 && attempt < Retries {
+				if sleep(ctx, retryWait(attempt)) != nil {
 					return ctx.Err()
 				}
+				continue
 			}
 			return e
 		}
@@ -203,15 +270,15 @@ func (c *Client) Download(ctx context.Context, raw string, max int64) ([]byte, s
 	req.Header.Set("Authorization", "Bearer "+c.Token)
 	res, err := c.http().Do(req)
 	if err != nil {
-		return nil, "", err
+		return nil, "", &NetError{err}
 	}
 	defer res.Body.Close()
 	if res.StatusCode != 200 {
-		return nil, "", fmt.Errorf("download: HTTP %d", res.StatusCode)
+		return nil, "", &Error{Status: res.StatusCode, Code: "download", Message: res.Status}
 	}
 	b, err := io.ReadAll(io.LimitReader(res.Body, max+1))
 	if err != nil {
-		return nil, "", err
+		return nil, "", &NetError{err}
 	}
 	if int64(len(b)) > max {
 		return nil, "", fmt.Errorf("file over %d bytes", max)
@@ -404,6 +471,17 @@ type SendInput struct {
 	Files   []FileRef  `json:"files,omitempty"`
 	Origin  *Origin    `json:"origin,omitempty"`
 	Sent    *time.Time `json:"sent,omitempty"`
+}
+
+func sleep(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 }
 
 // EscapeKey makes a reaction key safe in a path.
