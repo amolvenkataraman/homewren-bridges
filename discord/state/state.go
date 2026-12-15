@@ -37,6 +37,11 @@ type Portal struct {
 	DM           bool   `json:"dm,omitempty"`            // a DM channel: the bot posts, names in front
 	User         string `json:"user,omitempty"`          // DM: the Discord user at the other end
 	Declined     bool   `json:"declined,omitempty"`      // DM: the owner declined it as a request
+	// Linked is a Discord id from when bridging started: a catch-up never
+	// goes back before it. CaughtUp is the newest message a catch-up left
+	// out (its limits): later ones start after it, so it's reported once.
+	Linked   string `json:"linked,omitempty"`
+	CaughtUp string `json:"caught_up,omitempty"`
 }
 
 // Message links one Discord message to one HCP message.

@@ -66,6 +66,7 @@ func (b *Bridge) persist(ctx context.Context, what string, f func() error) error
 				return &gaveUp{err, poisoned}
 			}
 		}
+		b.waits.Add(1)
 		b.log.Printf("%s: %v; trying again in %v", what, err, backoff)
 		if sleepCtx(ctx, backoff) != nil {
 			return ctx.Err()

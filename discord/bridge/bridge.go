@@ -19,6 +19,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcp-bridges/discord/discordapi"
@@ -51,6 +52,11 @@ type Config struct {
 	Admins         []string `json:"admins,omitempty"` // old format: ignored (only the owner gives commands)
 	MaxFileBytes   int64    `json:"max_file_bytes"`   // per file, both ways (default 10 MiB, Discord's limit)
 	WebhookName    string   `json:"webhook_name"`     // default "HCP bridge"
+	// The catch-up after missed events brings over at most this much: the
+	// messages of the last CatchUpMaxAge (default 72h), at most
+	// CatchUpMaxMessages per channel (default 1000), newest kept.
+	CatchUpMaxAge      Duration `json:"catchup_max_age"`
+	CatchUpMaxMessages int      `json:"catchup_max_messages"`
 
 	HCPToken     string `json:"-"` // HCP_BRIDGE_TOKEN, or the file HCP_BRIDGE_TOKEN_FILE names
 	DiscordToken string `json:"-"` // DISCORD_BOT_TOKEN, or the file DISCORD_BOT_TOKEN_FILE names
@@ -117,9 +123,36 @@ func secret(name string) (string, error) {
 	return t, nil
 }
 
+// Duration is a time.Duration written as a string in JSON ("72h", "90m").
+type Duration time.Duration
+
+func (d *Duration) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err != nil {
+		return fmt.Errorf("a duration is a string such as \"72h\": %w", err)
+	}
+	v, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d = Duration(v)
+	return nil
+}
+
+func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(time.Duration(d).String()) }
+
 func (c *Config) check() error {
 	if c.HCPURL == "" || c.HCPToken == "" || c.DiscordToken == "" {
 		return errors.New("hcp_url, HCP_BRIDGE_TOKEN (or HCP_BRIDGE_TOKEN_FILE) and DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE) are required")
+	}
+	if c.CatchUpMaxAge < 0 || c.CatchUpMaxMessages < 0 {
+		return errors.New("catchup_max_age and catchup_max_messages can't be negative")
+	}
+	if c.CatchUpMaxAge == 0 {
+		c.CatchUpMaxAge = Duration(72 * time.Hour)
+	}
+	if c.CatchUpMaxMessages == 0 {
+		c.CatchUpMaxMessages = 1000
 	}
 	if c.State == "" {
 		c.State = "discord-state.json"
@@ -155,6 +188,9 @@ type Bridge struct {
 	channels map[string]discordapi.Channel // text channels the bot can see
 	convs    map[string]*hcp.Conversation  // HCP conversations, cached
 	ready    chan struct{}
+
+	catchUpReq chan struct{} // a catch-up is wanted (after an outage)
+	waits      atomic.Int64  // transient failures persist waited out
 }
 
 // New prepares a bridge; Run starts it.
@@ -179,6 +215,8 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 		channels: map[string]discordapi.Channel{},
 		convs:    map[string]*hcp.Conversation{},
 		ready:    make(chan struct{}),
+
+		catchUpReq: make(chan struct{}, 1),
 	}, nil
 }
 
@@ -219,6 +257,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			backoff = 60 * min
 		}
 	}
+	b.markLinked()
 	var wg sync.WaitGroup
 	defer wg.Wait() // after cancel, before closing the state
 	ctx, cancel := context.WithCancel(ctx)
@@ -326,7 +365,7 @@ func (b *Bridge) link(ctx context.Context, channel, open string) (*state.Portal,
 	if err != nil {
 		return nil, err
 	}
-	p := state.Portal{Channel: channel, Guild: ch.GuildID, Name: ch.Name, Conv: conv.ID}
+	p := state.Portal{Channel: channel, Guild: ch.GuildID, Name: ch.Name, Conv: conv.ID, Linked: discordapi.SnowflakeAt(time.Now())}
 	if wh, err := b.webhook(ctx, channel); err != nil {
 		b.log.Printf("no webhook for #%s (%v): HCP messages will be posted by the bot, prefixed with names", ch.Name, err)
 	} else {

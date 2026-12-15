@@ -21,14 +21,19 @@ import (
 // until it goes through (persist), so nothing is dropped during an outage:
 // later dispatches wait in the Gateway's queue (1024 of them); once that is
 // full the Gateway stops reading, and Discord replays what was missed when
-// the session resumes. If Discord won't resume it, the new session's
-// catch-up fetches the messages after the last one relayed.
+// the session resumes. In case it didn't (or events were lost some other
+// way), a catch-up runs after every outage: when a dispatch had to wait,
+// and when hcpLoop sees hcpd come back (requestCatchUp). A new session
+// catches up too (READY).
 func (b *Bridge) discordLoop(ctx context.Context) error {
 	for {
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
+		case <-b.catchUpReq:
+			b.catchUp(ctx, "hcpd is back")
 		case d := <-b.gw.Events:
+			before := b.waits.Load()
 			err := b.persist(ctx, "discord "+d.Type, func() error { return b.onDiscord(ctx, d) })
 			if err != nil {
 				if ctx.Err() != nil {
@@ -36,7 +41,18 @@ func (b *Bridge) discordLoop(ctx context.Context) error {
 				}
 				b.log.Printf("discord %s: %v", d.Type, err)
 			}
+			if b.waits.Load() != before {
+				b.requestCatchUp() // it waited out an outage
+			}
 		}
+	}
+}
+
+// requestCatchUp asks discordLoop for a catch-up (at most one pending).
+func (b *Bridge) requestCatchUp() {
+	select {
+	case b.catchUpReq <- struct{}{}:
+	default:
 	}
 }
 
@@ -58,7 +74,7 @@ func (b *Bridge) onDiscord(ctx context.Context, d discordapi.Dispatch) error {
 		b.log.Printf("discord: connected as %s", r.User.Username)
 		// A new session (a restart, or a session Discord wouldn't resume)
 		// replays nothing: fetch what was said meanwhile.
-		b.catchUp(ctx)
+		b.catchUp(ctx, "new Discord session")
 	case "GUILD_CREATE":
 		var g discordapi.Guild
 		if err := json.Unmarshal(d.Data, &g); err != nil {
@@ -109,66 +125,6 @@ func (b *Bridge) onDiscord(ctx context.Context, d discordapi.Dispatch) error {
 		return b.reactFromDiscord(ctx, &r, d.Type == "MESSAGE_REACTION_ADD")
 	}
 	return nil
-}
-
-// catchUpPages caps a catch-up per channel (100 messages a page): dispatches
-// wait meanwhile, and the Gateway stops reading once its queue is full.
-const catchUpPages = 10
-
-// catchUp relays, for each portal, the Discord messages after the newest
-// one already relayed from it, in order. Messages already relayed are
-// skipped by fromDiscord (and their txn makes a repeat harmless). A portal
-// with nothing relayed from Discord yet isn't backfilled: the bridge
-// doesn't import history. Edits, deletes and reactions made meanwhile, and
-// DMs from people with no portal yet, aren't recovered.
-func (b *Bridge) catchUp(ctx context.Context) {
-	last := b.st.LastInbound()
-	for _, p := range b.st.Portals() {
-		after := last[p.Channel]
-		if after == "" || p.Declined {
-			continue
-		}
-		n := 0
-		for page := 0; ; page++ {
-			if page == catchUpPages {
-				b.log.Printf("catch-up of %s stopped after %d messages; older ones in the gap are not bridged", p.Channel, n)
-				break
-			}
-			var ms []discordapi.Message
-			err := b.persist(ctx, "catch-up of "+p.Channel, func() (err error) {
-				ms, err = b.dc.MessagesAfter(ctx, p.Channel, after)
-				return err
-			})
-			if err != nil {
-				if ctx.Err() != nil {
-					return
-				}
-				b.log.Printf("catch-up of %s: %v", p.Channel, err)
-				break
-			}
-			for i := range ms {
-				m := &ms[i]
-				if m.GuildID == "" {
-					m.GuildID = p.Guild
-				}
-				err := b.persist(ctx, "catch-up of "+p.Channel+", message "+m.ID, func() error { return b.fromDiscord(ctx, m) })
-				if err != nil {
-					if ctx.Err() != nil {
-						return
-					}
-					b.log.Printf("catch-up of %s, message %s: %v", p.Channel, m.ID, err)
-				}
-				after = m.ID
-				n++
-			}
-			if len(ms) < 100 {
-				break
-			}
-		}
-		if n > 0 {
-			b.log.Printf("caught up %d messages in %s", n, p.Channel)
-		}
-	}
 }
 
 func (b *Bridge) isBot(id string) bool {

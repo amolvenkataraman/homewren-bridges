@@ -139,6 +139,11 @@ func (b *Bridge) dmPortal(ctx context.Context, ch discordapi.Channel, u discorda
 		return nil, err
 	}
 	p := state.Portal{Channel: ch.ID, Name: u.Name(), Conv: conv.ID, DM: true, User: u.ID, Declined: conv.Request == "declined"}
+	if old := b.st.Portal(ch.ID); old != nil {
+		p.Linked, p.CaughtUp = old.Linked, old.CaughtUp
+	} else {
+		p.Linked = discordapi.SnowflakeAt(time.Now())
+	}
 	b.mu.Lock()
 	b.convs[conv.ID] = &conv
 	b.mu.Unlock()

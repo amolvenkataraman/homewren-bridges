@@ -26,10 +26,20 @@ import (
 // cursor stays put, so a crash meanwhile replays it. If both services
 // answer and it still fails, it is given up, and a message is marked
 // failed at home.
+//
+// When hcpd comes back after an outage (the feed failed, or an event had to
+// wait), it asks for a catch-up from Discord: messages said meanwhile may
+// never have reached the bridge, if the Gateway's queue overflowed and
+// Discord didn't replay them.
 func (b *Bridge) hcpLoop(ctx context.Context) error {
+	down := false
 	for {
 		after := b.st.Cursor()
-		next, evs, err := b.hcp.Events(ctx, after, 30)
+		wait := 30
+		if down {
+			wait = 0 // answer at once, so its return is noticed at once
+		}
+		next, evs, err := b.hcp.Events(ctx, after, wait)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
@@ -37,12 +47,19 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 			if e, ok := err.(*hcp.Error); ok && e.Status == 401 {
 				return fmt.Errorf("hcp refused the bridge token: %w", err)
 			}
+			down = down || transient(err)
 			b.log.Printf("hcp events: %v", err)
-			if sleepCtx(ctx, 3*time.Second) != nil {
+			if sleepCtx(ctx, 3*b.minBackoff()) != nil {
 				return ctx.Err()
 			}
 			continue
 		}
+		if down {
+			down = false
+			b.log.Printf("hcpd is back: catching up with Discord")
+			b.requestCatchUp()
+		}
+		waits := b.waits.Load()
 		for _, ev := range evs {
 			what := fmt.Sprintf("hcp %s %d", ev.Type, ev.Seq)
 			err := b.persist(ctx, what, func() error { return b.onHCP(ctx, ev) })
@@ -56,6 +73,9 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 					b.gaveUpOn(ctx, ev, err)
 				}
 			}
+		}
+		if b.waits.Load() != waits {
+			b.requestCatchUp() // an event waited out an outage
 		}
 		if next > after {
 			if err := b.st.SetCursor(next); err != nil {
@@ -339,6 +359,9 @@ func nonceFor(hcpID string) string {
 	return "h" + hex.EncodeToString(h[:])[:24]
 }
 
+// findPages caps findPosted's search (100 messages a page).
+const findPages = 10
+
 // findPosted looks on Discord for a post that may have gone out before a
 // crash: the oldest message after pd.After from the portal's webhook
 // (under the same name) or the bot, with the same text and number of
@@ -348,7 +371,7 @@ func (b *Bridge) findPosted(ctx context.Context, p *state.Portal, pd *state.Pend
 	bot := b.botID
 	b.mu.Unlock()
 	after := pd.After
-	for page := 0; page < catchUpPages; page++ {
+	for page := 0; page < findPages; page++ {
 		ms, err := b.dc.MessagesAfter(ctx, p.Channel, after)
 		if err != nil {
 			return nil, err

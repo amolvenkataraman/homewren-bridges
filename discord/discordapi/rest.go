@@ -419,6 +419,19 @@ func (r *REST) MessagesAfter(ctx context.Context, channel, after string) ([]Mess
 	return ms, err
 }
 
+// MessagesBefore returns up to 100 of a channel's messages before the one
+// with ID before (the newest, when before is ""), newest first.
+func (r *REST) MessagesBefore(ctx context.Context, channel, before string) ([]Message, error) {
+	var ms []Message
+	q := url.Values{"limit": {"100"}}
+	if before != "" {
+		q.Set("before", before)
+	}
+	err := r.Do(ctx, "GET", "/channels/"+url.PathEscape(channel)+"/messages?"+q.Encode(), true, nil, nil, &ms)
+	slices.SortFunc(ms, func(a, b Message) int { return CompareIDs(b.ID, a.ID) })
+	return ms, err
+}
+
 // CompareIDs orders snowflakes (decimal strings) as numbers.
 func CompareIDs(a, b string) int {
 	if len(a) != len(b) {

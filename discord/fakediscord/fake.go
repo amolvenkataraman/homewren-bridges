@@ -77,6 +77,8 @@ type Fake struct {
 	closed     map[string]bool               // user id → refuses the bot's DMs
 	dms        map[string]discordapi.Channel // user id → the bot's DM channel with them
 	nonces     map[string]nonceUse           // author id + "/" + nonce → the message it made
+	noResume   bool                          // refuse resumes: a new session replays nothing
+	lose       bool                          // drop dispatches: neither sent nor kept for a resume
 }
 
 type nonceUse struct {
@@ -382,11 +384,47 @@ func (f *Fake) Messages(channel string) []discordapi.Message {
 			out = append(out, *m)
 		}
 	}
+	slices.SortFunc(out, func(a, b discordapi.Message) int { return discordapi.CompareIDs(a.ID, b.ID) })
 	return out
 }
 
-// listMessages serves GET /channels/{c}/messages?after=&limit= like
-// Discord: the oldest limit messages after the ID, newest first, without
+// SayAt posts a message as a Discord user as if made at t: its id and
+// timestamp are from then (for catch-up limits). Its MESSAGE_CREATE goes
+// out now, like any.
+func (f *Fake) SayAt(channel string, u discordapi.User, text string, t time.Time) discordapi.Message {
+	f.mu.Lock()
+	sf := (t.UnixMilli()-discordapi.Epoch)<<22 | int64(len(f.order)%4096)
+	m := &discordapi.Message{ID: strconv.FormatInt(sf, 10), ChannelID: channel, GuildID: f.Guild.ID, Author: u, Content: text, Timestamp: t.UTC().Truncate(time.Millisecond), Attachments: []discordapi.Attachment{}}
+	if c, _ := f.channel(channel); c.Type == discordapi.ChannelDM {
+		m.GuildID = ""
+	}
+	f.store(m)
+	c := *m
+	f.mu.Unlock()
+	f.dispatch("MESSAGE_CREATE", c)
+	return c
+}
+
+// RefuseResume makes Discord refuse to resume sessions (invalid session),
+// so a reconnecting bot starts a new one, which replays nothing.
+func (f *Fake) RefuseResume(refuse bool) {
+	f.mu.Lock()
+	f.noResume = refuse
+	f.mu.Unlock()
+}
+
+// Lose drops dispatches while on: the connection stays up, but events are
+// neither sent nor kept for a resume, as when a bot's queue overflowed and
+// Discord didn't replay. Messages are still stored (REST lists them).
+func (f *Fake) Lose(lose bool) {
+	f.mu.Lock()
+	f.lose = lose
+	f.mu.Unlock()
+}
+
+// listMessages serves the channel message list like Discord: with after,
+// the oldest limit messages after that id; with before (or neither), the
+// newest limit messages before it (or of all). Newest first, without
 // guild_id or member (REST message objects carry neither).
 func (f *Fake) listMessages(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
@@ -396,22 +434,33 @@ func (f *Fake) listMessages(w http.ResponseWriter, r *http.Request) {
 		fail(w, 404, 10003, "Unknown Channel")
 		return
 	}
-	after := r.URL.Query().Get("after")
+	after, before := r.URL.Query().Get("after"), r.URL.Query().Get("before")
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	if limit <= 0 || limit > 100 {
 		limit = 50
 	}
+	all := f.Messages(r.PathValue("c"))
 	out := []discordapi.Message{}
-	for _, m := range f.Messages(r.PathValue("c")) {
-		if after == "" || discordapi.CompareIDs(m.ID, after) > 0 {
-			m.GuildID, m.Member = "", nil
-			out = append(out, m)
-			if len(out) == limit {
-				break
+	if after != "" {
+		for _, m := range all {
+			if discordapi.CompareIDs(m.ID, after) > 0 {
+				out = append(out, m)
+				if len(out) == limit {
+					break
+				}
+			}
+		}
+		slices.Reverse(out)
+	} else {
+		for i := len(all) - 1; i >= 0 && len(out) < limit; i-- {
+			if before == "" || discordapi.CompareIDs(all[i].ID, before) < 0 {
+				out = append(out, all[i])
 			}
 		}
 	}
-	slices.Reverse(out)
+	for i := range out {
+		out[i].GuildID, out[i].Member = "", nil
+	}
 	reply(w, 200, out)
 }
 
@@ -512,6 +561,9 @@ func (f *Fake) dispatch(t string, d any) {
 		if f.intents&need == 0 {
 			return
 		}
+	}
+	if f.lose && t != "READY" && t != "GUILD_CREATE" && t != "RESUMED" {
+		return
 	}
 	f.seq++
 	f.log = append(f.log, frame{f.seq, t, d})
@@ -623,7 +675,7 @@ func (f *Fake) gateway(w http.ResponseWriter, r *http.Request) {
 			}
 			json.Unmarshal(p.D, &rs)
 			f.resumes++
-			if rs.Token != f.Token || rs.SessionID != f.session {
+			if rs.Token != f.Token || rs.SessionID != f.session || f.noResume {
 				f.write(c, map[string]any{"op": 9, "d": false})
 				break
 			}
