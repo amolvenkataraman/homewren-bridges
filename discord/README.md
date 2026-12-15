@@ -105,6 +105,11 @@ because they set it up.
   from HCP instead). Their portals belong to the owner.
 - Optional: `max_file_bytes` (default 10 MiB, Discord's upload limit for
   bots), `webhook_name` (default "HCP bridge").
+- Optional: `catchup_max_age` (a duration such as `"72h"` or `"6h30m"`;
+  default `"72h"`) and `catchup_max_messages` (default `1000` per
+  channel): how far back the catch-up goes after missed events (see
+  "Catch-up" below). They are config-file settings only; no environment
+  variables override them.
 - Files from before the one-owner model still load: `admins` and a link's
   `owner` are ignored (with a log line), and an old state file is moved to
   the new format on start (`dc.<id>` addresses become `discord/<id>`, as
@@ -225,8 +230,9 @@ What the bridge does about failures, so `Restart=always` is a last resort:
   for about 25 s, and then the event waits and is tried again, at most a
   minute apart, for as long as hcpd is away. Discord events queue in order
   behind it (1024 in memory); past that Discord replays them when the
-  Gateway session resumes, or the catch-up after a new session fetches the
-  messages. Nothing said on Discord meanwhile is dropped.
+  Gateway session resumes. When hcpd is back the bridge also runs a
+  catch-up (below), so messages are recovered even if events were lost
+  while the Discord connection stayed up.
 - **Discord down or failing.** HCP messages wait the same way: the event
   cursor doesn't move past a message that failed for a passing reason, so
   a restart replays it. A message Discord refuses for good is marked
@@ -334,13 +340,37 @@ while the owner's go out plain.
 Discord's rate limits are respected per route (the `X-RateLimit-*` headers,
 429 `retry_after`, global limits); HCP's `rate_limited` is waited out after
 `retry_after`. The Gateway heartbeats, notices a dead connection (no ACK),
-and resumes the session so nothing said during a blip is lost. A new
-session (after a restart or a crash, or when Discord won't resume) replays
-nothing, so the bridge then catches up: for each portal it fetches the
-messages after the newest one it relayed from Discord (up to 1000 per
-channel) and relays them in order, skipping any already relayed. Outages
-of hcpd or Discord, crashes and failed files are covered under "Running in
+and resumes the session so nothing said during a blip is lost. Outages of
+hcpd or Discord, crashes and failed files are covered under "Running in
 production".
+
+### Catch-up
+
+When the bridge may have missed Discord messages, it fetches them with
+Discord's REST API and relays them in order, skipping any already
+relayed. It does this:
+
+- at every start, and whenever the Gateway starts a new session (Discord
+  refused to resume one): a new session replays nothing;
+- when hcpd comes back after an outage, or anything had to wait one out:
+  if the Gateway's 1024-event queue overflowed and Discord didn't replay
+  what it dropped, the messages are fetched instead.
+
+For each portal, channels and DMs alike, it starts where it left off: after
+the newest message it relayed from Discord there (or, with none yet, from
+when the channel was linked or the DM opened). It brings over the newest
+`catchup_max_messages` (default 1000) that are no older than
+`catchup_max_age` (default 72 hours). The bridge's own posts don't count.
+If either limit left messages out, the bridge says so once, as itself:
+
+> Some Discord messages from 2026-12-12 09:00 UTC to 2026-12-13 18:20 UTC
+> weren't brought over (catch-up limit).
+
+In a channel the notice goes into the portal (the bridge's own user joins
+it to post). A direct conversation holds only two people, so for a DM it
+goes to the owner's chat with the bridge, starting "In the Discord DM with
+Name:". The bridge records where the gap ended, so a reconnect doesn't
+report it again.
 
 ## Tests
 
@@ -363,7 +393,10 @@ limits, chat-command linking, open-chat (channels, DMs, errors), DMs from
 strangers under the contact rules, and restarts. `outage_test.go` kills
 and restarts hcpd (an outage several times the client's retry window, and
 a bridge started before hcpd), fails Discord's REST API and CDN, and
-crashes the bridge between a post and its mapping. The database is dropped
+crashes the bridge between a post and its mapping. `catchup_test.go`
+checks each catch-up trigger (a start, a refused resume, hcpd coming back
+after events were lost) and the age and count limits, with messages dated
+in the past (`fakediscord.SayAt`), and the notice. The database is dropped
 afterwards. If another hcpd on the machine holds the calls port, set
 `HCP_CALLS=off` for the tests' hcpd.
 
@@ -390,14 +423,21 @@ control API, for the load tests in `hcp/tools/loadtest` (see its README).
 - Threads, forum channels, group DMs, stickers (shown as text), embeds,
   polls, voice and custom-emoji reactions are not bridged.
 - No backfill of a channel's past messages.
-- While the bridge itself is down (stopped, crashed, or a Gateway session
-  Discord wouldn't resume), only new messages are caught up afterwards:
-  edits, deletes and reactions made meanwhile are not recovered, nor are
-  DMs from people with no portal yet. (An hcpd outage alone loses none of
-  these: the bridge stays connected to Discord and holds them.)
-- The catch-up stops at 1,000 messages per channel (ten pages of 100); a
-  longer gap loses the older part, and the log says so.
-- A channel with nothing relayed from Discord yet is not caught up at all.
+- Catch-up brings back messages only: edits, deletes and reactions made
+  while events were missed are not recovered.
+- DMs from people with no portal yet can't be caught up. A bot can't list
+  its DM channels, and Discord's REST API reads a DM only by its channel
+  id, which the bridge learns from the first message's event. If that
+  event is missed, the DM shows up when the person writes again (from
+  then on). A DM portal that exists is caught up like a channel. (For
+  people the bridge already knows from a server, it could open the DM
+  channel with each and read it, but that means a request per known
+  person on every catch-up, and it isn't done.)
+- Catch-up keeps the newest `catchup_max_messages` (default 1000) per
+  channel, none older than `catchup_max_age` (default 72 hours); the older
+  part of a longer gap is left out, with a notice (see "Catch-up").
+- A portal from before this version with nothing relayed from Discord yet
+  is caught up from the first start of this version onwards.
 - The crash safeguard for webhook posts looks back from five minutes
   before the post and matches on webhook name, text and file count; two
   identical unrelayed posts in that window could be matched the wrong way
