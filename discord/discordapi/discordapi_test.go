@@ -219,3 +219,67 @@ func TestDirectMessages(t *testing.T) {
 		t.Fatalf("closed DMs: %v", err)
 	}
 }
+
+// Create Message with enforce_nonce: a repeat of the same nonce by the same
+// author within the window returns the first message and makes no other
+// (Discord: "checked for uniqueness in the past few minutes"); another
+// nonce, or the same after the window, makes a new one. Without
+// enforce_nonce a nonce changes nothing.
+func TestNonce(t *testing.T) {
+	f := fakediscord.New()
+	defer f.Close()
+	ch := f.AddChannel("general")
+	rest := &discordapi.REST{Base: f.API(), Token: f.Token, RetryWait: time.Millisecond}
+	ctx := context.Background()
+	post := func(text, nonce string, enforce bool) discordapi.Message {
+		t.Helper()
+		m, err := rest.CreateMessage(ctx, ch.ID, discordapi.Send{Content: text, Nonce: nonce, EnforceNonce: enforce})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return m
+	}
+	a := post("one", "n1", true)
+	if again := post("one", "n1", true); again.ID != a.ID {
+		t.Fatalf("a repeat made %s, want %s", again.ID, a.ID)
+	}
+	if b := post("two", "n2", true); b.ID == a.ID {
+		t.Fatal("another nonce returned the first message")
+	}
+	if c := post("loose", "n1x", false); c.ID == post("loose", "n1x", false).ID {
+		t.Fatal("a nonce without enforce_nonce deduplicated")
+	}
+	if n := len(f.Messages(ch.ID)); n != 4 {
+		t.Fatalf("%d messages, want 4", n)
+	}
+	f.NonceWindow = 50 * time.Millisecond
+	time.Sleep(60 * time.Millisecond)
+	if late := post("one", "n1", true); late.ID == a.ID {
+		t.Fatal("the nonce outlived the window")
+	}
+
+	// A bot post with an enforced nonce is tried again after a 5xx; a
+	// webhook post (no nonce) isn't, since it may have gone out.
+	f.Fail("POST /channels/", 1, 500)
+	if m := post("after a 500", "n3", true); m.Content != "after a 500" {
+		t.Fatalf("%+v", m)
+	}
+	wh, err := rest.CreateWebhook(ctx, ch.ID, "HCP bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := f.Failed()
+	f.Fail("POST /webhooks/", 1, 500)
+	if _, err := rest.ExecuteWebhook(ctx, wh.ID, wh.Token, discordapi.Send{Content: "x", Username: "Alice"}); !discordapi.Transient(err) || f.Failed() != before+1 {
+		t.Fatalf("webhook after a 500: %v, %d failures", err, f.Failed()-before)
+	}
+	f.Fail("POST /webhooks/", 1, 0) // reset: no answer
+	if _, err := rest.ExecuteWebhook(ctx, wh.ID, wh.Token, discordapi.Send{Content: "x", Username: "Alice"}); !discordapi.Transient(err) {
+		t.Fatalf("webhook after a reset: %v", err)
+	}
+	for _, m := range f.Messages(ch.ID) {
+		if m.Content == "x" {
+			t.Fatal("a failed webhook post was made")
+		}
+	}
+}

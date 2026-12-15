@@ -92,7 +92,19 @@ type retryMode int
 const (
 	retryAll  retryMode = iota // 429, 5xx and no answer, a few times
 	retryNone                  // nothing (rate limits are still waited out first)
+	// retrySafe is for posts a repeat would duplicate: only failures that
+	// show Discord didn't act (429, a connection never made) are tried
+	// again here. After a 5xx or a lost answer the post may have gone out;
+	// the caller looks before posting again.
+	retrySafe
 )
+
+// dialFailed reports a connection that was never made, so the request
+// never reached Discord.
+func dialFailed(err error) bool {
+	var oe *net.OpError
+	return errors.As(err, &oe) && oe.Op == "dial"
+}
 
 // IsCode reports a Discord error with this JSON code.
 func IsCode(err error, code int) bool {
@@ -273,7 +285,7 @@ func (r *REST) do(ctx context.Context, method, path string, auth bool, in any, f
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if mode == retryAll && attempt < 3 {
+			if (mode == retryAll || mode == retrySafe && dialFailed(err)) && attempt < 3 {
 				if sleep(ctx, r.retryWait()<<attempt) != nil {
 					return ctx.Err()
 				}
@@ -415,11 +427,17 @@ func CompareIDs(a, b string) int {
 	return strings.Compare(a, b)
 }
 
-// CreateMessage posts as the bot.
+// CreateMessage posts as the bot. With an enforced nonce a repeat returns
+// the same message, so it is tried again like any request; without one,
+// only when it surely didn't arrive.
 func (r *REST) CreateMessage(ctx context.Context, channel string, s Send) (Message, error) {
 	attachmentsFor(&s)
+	mode := retrySafe
+	if s.Nonce != "" && s.EnforceNonce {
+		mode = retryAll
+	}
 	var m Message
-	err := r.Do(ctx, "POST", "/channels/"+url.PathEscape(channel)+"/messages", true, s, s.Files, &m)
+	err := r.do(ctx, "POST", "/channels/"+url.PathEscape(channel)+"/messages", true, s, s.Files, &m, mode)
 	return m, err
 }
 
@@ -458,10 +476,13 @@ func webhookPath(id, token string) string {
 }
 
 // ExecuteWebhook posts through a webhook and waits for the message.
+// Webhooks take no nonce, so it is tried again only when it surely didn't
+// arrive (a 429, a connection never made).
 func (r *REST) ExecuteWebhook(ctx context.Context, id, token string, s Send) (Message, error) {
 	attachmentsFor(&s)
+	s.Nonce, s.EnforceNonce = "", false
 	var m Message
-	err := r.Do(ctx, "POST", webhookPath(id, token)+"?wait=true", false, s, s.Files, &m)
+	err := r.do(ctx, "POST", webhookPath(id, token)+"?wait=true", false, s, s.Files, &m, retrySafe)
 	return m, err
 }
 

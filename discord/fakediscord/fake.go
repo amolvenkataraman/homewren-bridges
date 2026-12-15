@@ -4,7 +4,9 @@
 // over WebSocket (hello, heartbeats, identify, resume with replay, invalid
 // sessions) and the REST routes the bridge uses (messages, reactions,
 // webhooks, multipart attachments, users, guild members, DM channels, a
-// CDN), with rate-limit headers and 429s on demand.
+// CDN, enforced nonces), with rate-limit headers, and 429s, server errors
+// and resets on demand. Ids are real-looking snowflakes: they grow with
+// time and tell their age.
 //
 // Users made with NewUser are members of the one guild; NewStranger makes
 // one who shares no guild with the bot, so the bot can't DM them (50007),
@@ -47,6 +49,9 @@ type Fake struct {
 	// OnCreate, if set, is called with each message the bot or a webhook
 	// posts, as it is stored (load tests time deliveries with it).
 	OnCreate func(discordapi.Message)
+	// NonceWindow is how long an enforced nonce is remembered (Discord:
+	// "the past few minutes"; default five).
+	NonceWindow time.Duration
 
 	mu         sync.Mutex
 	next       int64
@@ -71,6 +76,12 @@ type Fake struct {
 	members    map[string]bool               // user id → in the guild
 	closed     map[string]bool               // user id → refuses the bot's DMs
 	dms        map[string]discordapi.Channel // user id → the bot's DM channel with them
+	nonces     map[string]nonceUse           // author id + "/" + nonce → the message it made
+}
+
+type nonceUse struct {
+	msg string
+	at  time.Time
 }
 
 // failRule makes requests fail: n more of those whose "METHOD /path"
@@ -103,7 +114,6 @@ func New() *Fake {
 		Token:       "fake-bot-token",
 		Bot:         discordapi.User{ID: "900000000000000001", Username: "HCP", Bot: true},
 		HeartbeatMS: 45000,
-		next:        1000000000000000000,
 		msgs:        map[string]*discordapi.Message{},
 		reactions:   map[string]map[string][]string{},
 		webhooks:    map[string]*discordapi.Webhook{},
@@ -113,6 +123,7 @@ func New() *Fake {
 		members:     map[string]bool{},
 		closed:      map[string]bool{},
 		dms:         map[string]discordapi.Channel{},
+		nonces:      map[string]nonceUse{},
 	}
 	f.Guild = discordapi.Guild{ID: f.id(), Name: "Household"}
 	mux := http.NewServeMux()
@@ -161,9 +172,15 @@ func (f *Fake) GatewayURL() string {
 // CDN is the file origin.
 func (f *Fake) CDN() string { return f.Server.URL + "/cdn" }
 
+// id makes a snowflake: the time since Discord's epoch, so ids grow with
+// time and tell their age as Discord's do.
 func (f *Fake) id() string {
-	f.next++
-	return strconv.FormatInt(f.next, 10)
+	sf := (time.Now().UnixMilli() - discordapi.Epoch) << 22
+	if sf <= f.next {
+		sf = f.next + 1
+	}
+	f.next = sf
+	return strconv.FormatInt(sf, 10)
 }
 
 // AddChannel makes a text channel in the guild.
@@ -853,7 +870,26 @@ func (f *Fake) botPost(w http.ResponseWriter, r *http.Request) {
 		fail(w, 403, discordapi.CodeCannotDM, "Cannot send messages to this user")
 		return
 	}
+	// An enforced nonce the bot used in the window returns that message.
+	key := f.Bot.ID + "/" + s.Nonce
+	window := f.NonceWindow
+	if window <= 0 {
+		window = 5 * time.Minute
+	}
+	if s.Nonce != "" && s.EnforceNonce {
+		if u, ok := f.nonces[key]; ok && time.Since(u.at) < window {
+			if prev, ok := f.msgs[u.msg]; ok {
+				c := *prev
+				f.mu.Unlock()
+				reply(w, 200, c)
+				return
+			}
+		}
+	}
 	m := f.newMessage(r.PathValue("c"), f.Bot, s)
+	if s.Nonce != "" && s.EnforceNonce {
+		f.nonces[key] = nonceUse{m.ID, time.Now()}
+	}
 	c := *m
 	f.mu.Unlock()
 	if f.OnCreate != nil {

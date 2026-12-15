@@ -8,10 +8,12 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"hcp-bridges/discord/bridge"
+	"hcp-bridges/discord/discordapi"
 	"hcp-bridges/discord/hcp"
 )
 
@@ -187,5 +189,63 @@ func TestDiscordFailures(t *testing.T) {
 	waitStatus(m5, "sent")
 	if got := strings.Join(onDiscord(), "|"); got != "one|two|after the poison" {
 		t.Fatalf("on Discord: %s", got)
+	}
+}
+
+// A crash between posting to Discord and recording the mapping: on
+// restart the event is replayed, the bridge finds its post on Discord and
+// doesn't post again; the status is sent. Both for a webhook post and for
+// a bot post (a DM).
+func TestNoDuplicateAfterCrash(t *testing.T) {
+	r := newRig(t)
+	general := r.fake.AddChannel("general")
+	charlie := r.fake.NewUser("charlie", "Charlie")
+	r.cfg.Links = []bridge.Link{{Channel: general.ID}}
+	var crash atomic.Value // the text whose post "crashes" the bridge
+	crash.Store("")
+	r.fake.OnCreate = func(m discordapi.Message) {
+		if want := crash.Load().(string); want != "" && strings.HasSuffix(m.Content, want) {
+			crash.Store("")
+			r.cancel() // as the post is made, before the bridge hears back
+		}
+	}
+	r.start()
+	var portal *conv
+	waitFor(t, "the #general portal", func() bool { portal = r.alice.findConv("#general"); return portal != nil })
+	dmPortal, _, errText := r.alice.open("discord/" + charlie.ID)
+	if dmPortal == nil {
+		t.Fatal(errText)
+	}
+	dmChannel, _ := r.fake.DMChannel(charlie.ID)
+
+	for _, tc := range []struct {
+		conv, channel, text string
+	}{{portal.ID, general.ID, "said just before a crash"}, {dmPortal.ID, dmChannel.ID, "a DM just before a crash"}} {
+		crash.Store(tc.text)
+		var m msg
+		r.alice.must("POST", "/conversations/"+tc.conv+"/messages", map[string]any{"txn": tc.text, "type": "msg.text", "body": map[string]string{"text": tc.text}}, &m)
+		waitFor(t, "the crash", func() bool { return crash.Load().(string) == "" })
+		r.stop()
+		r.start()
+		waitFor(t, "status sent after the restart", func() bool { s, _ := r.alice.statusOf(m.ID); return s == "sent" })
+		n := 0
+		for _, dm := range r.fake.Messages(tc.channel) {
+			if strings.HasSuffix(dm.Content, tc.text) {
+				n++
+			}
+		}
+		if n != 1 {
+			t.Fatalf("%q is on Discord %d times", tc.text, n)
+		}
+		// The mapping was recorded: an edit at home reaches that post.
+		r.alice.must("PATCH", "/messages/"+m.ID, map[string]any{"body": map[string]string{"text": tc.text + " (edited)"}}, nil)
+		waitFor(t, "the edit", func() bool {
+			for _, dm := range r.fake.Messages(tc.channel) {
+				if strings.HasSuffix(dm.Content, tc.text+" (edited)") {
+					return true
+				}
+			}
+			return false
+		})
 	}
 }

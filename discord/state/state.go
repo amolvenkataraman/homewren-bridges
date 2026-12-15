@@ -48,6 +48,16 @@ type Message struct {
 	Reacted []string `json:"reacted,omitempty"` // emoji the bot added for HCP people
 }
 
+// Pending is an HCP message being posted to Discord: recorded before the
+// post, gone once its mapping is recorded or the post fails for good. One
+// left after a crash (or a post with no answer) may have gone out, so the
+// bridge looks for it on Discord before posting again.
+type Pending struct {
+	HCP     string `json:"hcp"`
+	Channel string `json:"channel"`
+	After   string `json:"after"` // a Discord id from shortly before the post: look after it
+}
+
 // User links one Discord user to their bridged HCP user.
 type User struct {
 	Discord string `json:"discord"`
@@ -69,6 +79,7 @@ type file struct {
 	Portals  map[string]*Portal  `json:"portals"`
 	Messages map[string]*Message `json:"messages"`
 	Users    map[string]*User    `json:"users"`
+	Pending  map[string]*Pending `json:"pending,omitempty"` // by HCP message id
 }
 
 // Store is the mapping table, safe for concurrent use.
@@ -99,6 +110,8 @@ type change struct {
 	Message       *Message `json:"message,omitempty"`
 	DeleteMessage string   `json:"delete_message,omitempty"`
 	User          *User    `json:"user,omitempty"`
+	Pending       *Pending `json:"pending,omitempty"`
+	DonePending   string   `json:"done_pending,omitempty"`
 }
 
 // minCompact is the journal size below which it is never folded into the
@@ -133,7 +146,7 @@ func Open(path string) (*Store, error) {
 }
 
 func open(path string) (*Store, error) {
-	s := &Store{path: path, f: file{Version: version, Portals: map[string]*Portal{}, Messages: map[string]*Message{}, Users: map[string]*User{}}}
+	s := &Store{path: path, f: file{Version: version, Portals: map[string]*Portal{}, Messages: map[string]*Message{}, Users: map[string]*User{}, Pending: map[string]*Pending{}}}
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return nil, err
@@ -150,6 +163,9 @@ func open(path string) (*Store, error) {
 		}
 		if s.f.Users == nil {
 			s.f.Users = map[string]*User{}
+		}
+		if s.f.Pending == nil {
+			s.f.Pending = map[string]*Pending{}
 		}
 		s.snapSize = int64(len(b))
 		if s.f.Version < version {
@@ -252,10 +268,21 @@ func (s *Store) apply(c change) {
 				delete(s.byHCP, m.HCP)
 			}
 		}
+		for id, p := range s.f.Pending {
+			if p.Channel == c.RemovePortal {
+				delete(s.f.Pending, id)
+			}
+		}
 	case c.Message != nil:
 		m := *c.Message
 		s.f.Messages[m.Discord] = &m
 		s.byHCP[m.HCP] = m.Discord
+		delete(s.f.Pending, m.HCP)
+	case c.Pending != nil:
+		p := *c.Pending
+		s.f.Pending[p.HCP] = &p
+	case c.DonePending != "":
+		delete(s.f.Pending, c.DonePending)
 	case c.DeleteMessage != "":
 		if m := s.f.Messages[c.DeleteMessage]; m != nil {
 			delete(s.f.Messages, c.DeleteMessage)
@@ -472,6 +499,35 @@ func (s *Store) DeleteMessage(discord string) error {
 		return nil
 	}
 	return s.commit(change{DeleteMessage: discord})
+}
+
+// Pending by HCP message id, or nil.
+func (s *Store) Pending(hcp string) *Pending {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.f.Pending[hcp]; p != nil {
+		c := *p
+		return &c
+	}
+	return nil
+}
+
+// PutPending records a post about to be made (synced before it is).
+func (s *Store) PutPending(p Pending) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.commit(change{Pending: &p})
+}
+
+// DonePending forgets a post that failed for good. (Recording its mapping
+// with PutMessage forgets it too.)
+func (s *Store) DonePending(hcp string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.f.Pending[hcp] == nil {
+		return nil
+	}
+	return s.commit(change{DonePending: hcp})
 }
 
 // LastInbound returns, per channel, the newest Discord message relayed from

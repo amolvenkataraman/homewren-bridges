@@ -4,6 +4,8 @@ package bridge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -284,24 +286,93 @@ func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (fai
 	// front. In a DM (no webhooks there) the bot is the owner's voice: their
 	// messages go out plain, anyone else's with their name in front.
 	send := discordapi.Send{Content: content, Files: files, AllowedMentions: &discordapi.AllowedMentions{Parse: []string{}}}
-	var dm discordapi.Message
-	if p.WebhookID != "" && !p.DM {
+	webhook := p.WebhookID != "" && !p.DM
+	if webhook {
 		send.Username = webhookName(name)
-		dm, err = b.dc.ExecuteWebhook(ctx, p.WebhookID, p.WebhookToken, send)
 	} else {
 		send.Content = b.botContent(p, m.From.Addr, name, content)
-		dm, err = b.dc.CreateMessage(ctx, p.Channel, send)
+		send.Nonce, send.EnforceNonce = nonceFor(m.ID), true
 	}
-	if discordapi.IsCode(err, discordapi.CodeCannotDM) {
-		return nil, failure(p.Name + " doesn't accept direct messages from the bot on Discord")
-	}
-	if err != nil {
+	// No duplicates (a crash, or no answer, between posting and recording
+	// the mapping): the post is recorded as pending first, and a pending
+	// one is looked for on Discord before posting again. Bot posts also
+	// carry a nonce, which Discord enforces for a few minutes.
+	var dm *discordapi.Message
+	if pd := b.st.Pending(m.ID); pd != nil {
+		if dm, err = b.findPosted(ctx, p, pd, webhook, send); err != nil {
+			return nil, err
+		}
+	} else if err := b.st.PutPending(state.Pending{HCP: m.ID, Channel: p.Channel, After: discordapi.SnowflakeAt(time.Now().Add(-pendingSlack))}); err != nil {
 		return nil, err
 	}
-	if err := b.st.PutMessage(state.Message{Discord: dm.ID, Channel: p.Channel, HCP: m.ID, Conv: p.Conv, Webhook: p.WebhookID != "" && !p.DM}); err != nil {
+	if dm == nil {
+		var posted discordapi.Message
+		if webhook {
+			posted, err = b.dc.ExecuteWebhook(ctx, p.WebhookID, p.WebhookToken, send)
+		} else {
+			posted, err = b.dc.CreateMessage(ctx, p.Channel, send)
+		}
+		if err != nil {
+			if ctx.Err() == nil && !transient(err) {
+				b.st.DonePending(m.ID) // refused: nothing went out
+			}
+			if discordapi.IsCode(err, discordapi.CodeCannotDM) {
+				return nil, failure(p.Name + " doesn't accept direct messages from the bot on Discord")
+			}
+			return nil, err
+		}
+		dm = &posted
+	}
+	if err := b.st.PutMessage(state.Message{Discord: dm.ID, Channel: p.Channel, HCP: m.ID, Conv: p.Conv, Webhook: webhook}); err != nil {
 		return nil, err
 	}
 	return failed, nil
+}
+
+// pendingSlack is how far before a post its search starts, for clocks
+// that disagree with Discord's.
+const pendingSlack = 5 * time.Minute
+
+// nonceFor is a bot post's nonce: 25 characters from the HCP message id.
+func nonceFor(hcpID string) string {
+	h := sha256.Sum256([]byte(hcpID))
+	return "h" + hex.EncodeToString(h[:])[:24]
+}
+
+// findPosted looks on Discord for a post that may have gone out before a
+// crash: the oldest message after pd.After from the portal's webhook
+// (under the same name) or the bot, with the same text and number of
+// files, that isn't mapped to anything yet.
+func (b *Bridge) findPosted(ctx context.Context, p *state.Portal, pd *state.Pending, webhook bool, send discordapi.Send) (*discordapi.Message, error) {
+	b.mu.Lock()
+	bot := b.botID
+	b.mu.Unlock()
+	after := pd.After
+	for page := 0; page < catchUpPages; page++ {
+		ms, err := b.dc.MessagesAfter(ctx, p.Channel, after)
+		if err != nil {
+			return nil, err
+		}
+		for i := range ms {
+			m := &ms[i]
+			after = m.ID
+			if b.st.Message(m.ID) != nil {
+				continue
+			}
+			ours := m.WebhookID == "" && m.Author.ID == bot
+			if webhook {
+				ours = m.WebhookID == p.WebhookID && m.Author.Username == send.Username
+			}
+			if ours && strings.TrimSpace(m.Content) == strings.TrimSpace(send.Content) && len(m.Attachments) == len(send.Files) {
+				b.log.Printf("found %s on Discord (%s), posted before a crash or a lost answer: not posting it again", pd.HCP, m.ID)
+				return m, nil
+			}
+		}
+		if len(ms) < 100 {
+			break
+		}
+	}
+	return nil, nil
 }
 
 func (b *Bridge) status(ctx context.Context, msg, status, reason string) error {

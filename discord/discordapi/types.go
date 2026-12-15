@@ -8,6 +8,7 @@ package discordapi
 
 import (
 	"encoding/json"
+	"strconv"
 	"time"
 )
 
@@ -216,4 +217,33 @@ type Send struct {
 	Reference       *MessageReference `json:"message_reference,omitempty"` // bot messages only
 	Attachments     []map[string]any  `json:"attachments,omitempty"`
 	Files           []File            `json:"-"`
+	// Nonce with EnforceNonce makes a bot post idempotent: if the same
+	// author made a message with the same nonce in the past few minutes,
+	// Discord returns it instead of making another. Up to 25 characters;
+	// bot messages only (webhooks take no nonce).
+	Nonce        string `json:"nonce,omitempty"`
+	EnforceNonce bool   `json:"enforce_nonce,omitempty"`
+}
+
+// Epoch is Discord's epoch (2015-01-01) in Unix milliseconds: a snowflake
+// is the milliseconds since it, shifted left 22 bits.
+const Epoch = 1420070400000
+
+// SnowflakeAt is the smallest snowflake of an instant: every message made
+// after t has a greater id.
+func SnowflakeAt(t time.Time) string {
+	ms := t.UnixMilli() - Epoch
+	if ms < 0 {
+		ms = 0
+	}
+	return strconv.FormatUint(uint64(ms)<<22, 10)
+}
+
+// SnowflakeTime is when a snowflake was made.
+func SnowflakeTime(id string) (time.Time, bool) {
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(int64(n>>22) + Epoch), true
 }

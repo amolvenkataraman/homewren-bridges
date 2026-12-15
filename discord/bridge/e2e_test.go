@@ -92,6 +92,7 @@ type rig struct {
 	fake   *fakediscord.Fake
 	cfg    bridge.Config
 	stop   func()
+	cancel context.CancelFunc // stops the bridge without waiting (a crash)
 	b      *bridge.Bridge
 	bridge struct{ ID, User, Owner string }
 }
@@ -145,7 +146,7 @@ func (r *rig) start() {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- b.Run(ctx) }()
-	r.b = b
+	r.b, r.cancel = b, cancel
 	var once sync.Once
 	stop := func() {
 		once.Do(func() {

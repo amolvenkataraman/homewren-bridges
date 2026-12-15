@@ -195,3 +195,35 @@ func TestLock(t *testing.T) {
 	}
 	s2.Close()
 }
+
+// A pending post survives a reopen (it's what a crash leaves) and goes
+// when its mapping is recorded, when it's done, or with its portal.
+func TestPending(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.PutPortal(Portal{Channel: "1", Conv: "c_1"})
+	s.PutPending(Pending{HCP: "m_1", Channel: "1", After: "100"})
+	s.PutPending(Pending{HCP: "m_2", Channel: "1", After: "100"})
+	s.PutPending(Pending{HCP: "m_3", Channel: "1", After: "100"})
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if p := s.Pending("m_1"); p == nil || p.Channel != "1" || p.After != "100" {
+		t.Fatalf("after a reopen: %+v", p)
+	}
+	s.PutMessage(Message{Discord: "200", Channel: "1", HCP: "m_1", Conv: "c_1"})
+	s.DonePending("m_2")
+	if s.Pending("m_1") != nil || s.Pending("m_2") != nil || s.Pending("m_3") == nil {
+		t.Fatal("mapping or done didn't clear it")
+	}
+	s.RemovePortal("1")
+	if s.Pending("m_3") != nil {
+		t.Fatal("unlinking kept it")
+	}
+	s.Close()
+}
