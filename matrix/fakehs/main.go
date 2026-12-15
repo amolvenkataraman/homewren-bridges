@@ -13,7 +13,7 @@
 //	POST /rooms/{room}/say {user, text, file_bytes?} → {event}     a remote person posts (encrypted in an encrypted room)
 //	GET  /received?after=N                   → {next, items}         what owners' gateways posted, with arrival times (decrypted by a remote member in encrypted rooms)
 //	GET  /messages?room=                     → [{event, sender, body}]  a room's plaintext messages
-//	GET  /stats                              → {sent_by_type}          events clients sent, by type: encrypted rooms carry only m.room.encrypted
+//	GET  /stats                              → {sent_by_type}          events clients sent, by type and by side (gateway or remote people)
 package main
 
 import (
@@ -82,14 +82,16 @@ func (s *server) record(it item) {
 // onSend records owners' plaintext sends as they reach the homeserver.
 func (s *server) onSend(room, sender, typ string, content []byte) {
 	s.mu.Lock()
-	s.types[typ]++
+	remo := s.isRemo[sender]
+	from := " from the gateway"
+	if remo {
+		from = " from remote people"
+	}
+	s.types[typ+from]++
 	s.mu.Unlock()
 	if typ != "m.room.message" {
 		return
 	}
-	s.mu.Lock()
-	remo := s.isRemo[sender]
-	s.mu.Unlock()
 	if remo {
 		return
 	}
@@ -191,6 +193,15 @@ func (s *server) makeRoom(w http.ResponseWriter, r *http.Request) {
 		if _, err := rm.cli.JoinRoomByID(s.ctx, room); err != nil {
 			http.Error(w, err.Error(), 500)
 			return
+		}
+		if in.Encrypted {
+			// A real homeserver hands a joining client the room's state; the
+			// fake's /sync doesn't, so tell the client the room is encrypted,
+			// or it would send in plaintext.
+			if err := rm.cli.StateStore.SetEncryptionEvent(s.ctx, room, &event.EncryptionEventContent{Algorithm: id.AlgorithmMegolmV1}); err != nil {
+				http.Error(w, err.Error(), 500)
+				return
+			}
 		}
 		users = append(users, rm.cli.UserID.String())
 	}
