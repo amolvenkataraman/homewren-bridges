@@ -14,6 +14,7 @@ import (
 
 	"hcp-bridges/discord/bridge"
 	"hcp-bridges/discord/discordapi"
+	"hcp-bridges/discord/fakediscord"
 	"hcp-bridges/discord/hcp"
 )
 
@@ -248,4 +249,39 @@ func TestNoDuplicateAfterCrash(t *testing.T) {
 			return false
 		})
 	}
+}
+
+// A file whose download from Discord's CDN fails transiently is tried
+// again and arrives; one that keeps failing becomes "[file not bridged]"
+// and the message still arrives.
+func TestAttachmentRetries(t *testing.T) {
+	r := newRig(t)
+	general := r.fake.AddChannel("general")
+	r.cfg.Links = []bridge.Link{{Channel: general.ID}}
+	r.start()
+	var portal *conv
+	waitFor(t, "the #general portal", func() bool { portal = r.alice.findConv("#general"); return portal != nil })
+	charlie := r.fake.NewUser("charlie", "Charlie")
+	last := func() msg {
+		h := r.alice.history(portal.ID)
+		if len(h) == 0 {
+			return msg{}
+		}
+		return h[len(h)-1]
+	}
+
+	r.fake.Fail("GET /cdn/attachments/", 2, 503)
+	r.fake.Say(general.ID, charlie, "a photo", fakediscord.Attach("a.png", "image/png", []byte("png bytes")))
+	waitFor(t, "the photo", func() bool { m := last(); return m.text() == "a photo" })
+	if m := last(); len(m.Files) != 1 || m.Files[0].Name != "a.png" || string(r.alice.download(m.Files[0].URL)) != "png bytes" {
+		t.Fatalf("after two 503s: %+v", m)
+	}
+
+	r.fake.Fail("GET /cdn/attachments/", 100, 0)
+	r.fake.Say(general.ID, charlie, "another", fakediscord.Attach("b.png", "image/png", []byte("more")))
+	waitFor(t, "the message without its file", func() bool { m := last(); return strings.HasPrefix(m.text(), "another") })
+	if m := last(); len(m.Files) != 0 || m.text() != "another\n[file not bridged: b.png]" {
+		t.Fatalf("after resets: %+v %q", m, m.text())
+	}
+	r.fake.Fail("GET /cdn/attachments/", 0, 0)
 }

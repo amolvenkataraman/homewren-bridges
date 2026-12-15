@@ -128,7 +128,7 @@ func New() *Fake {
 	f.Guild = discordapi.Guild{ID: f.id(), Name: "Household"}
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /gateway", f.gateway)
-	mux.HandleFunc("GET /cdn/", f.cdn)
+	mux.HandleFunc("GET /cdn/", f.limit(f.cdn))
 	api := "/api/v10"
 	mux.HandleFunc("GET "+api+"/gateway/bot", f.auth(func(w http.ResponseWriter, r *http.Request) {
 		reply(w, 200, map[string]any{"url": f.GatewayURL()})
@@ -455,8 +455,8 @@ func (f *Fake) RateLimit(prefix string, n int) {
 	f.mu.Unlock()
 }
 
-// Fail makes the next n REST requests whose "METHOD /path" (after
-// /api/v10) starts with prefix fail: with this HTTP status, or, with
+// Fail makes the next n REST or CDN requests whose "METHOD /path" (after
+// /api/v10, for REST) starts with prefix fail: with this HTTP status, or, with
 // status 0, by closing the connection without an answer (a reset). An
 // empty prefix takes Discord's whole REST API down (the Gateway stays).
 // Fail(prefix, 0, 0) ends it.

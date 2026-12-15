@@ -232,6 +232,12 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 	var notes []string
 	for _, a := range m.Attachments {
 		f, err := b.importAttachment(ctx, a)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if hcp.Transient(err) {
+			return err // hcpd is down: the whole message waits (persist)
+		}
 		if err != nil {
 			b.log.Printf("attachment %s: %v", a.Filename, err)
 			notes = append(notes, fmt.Sprintf("[file not bridged: %s]", a.Filename))
@@ -260,7 +266,29 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 	return b.st.PutMessage(state.Message{Discord: m.ID, Channel: m.ChannelID, HCP: sent.ID, Conv: p.Conv, Author: u.Addr})
 }
 
+// importTries is how often a file is tried when the failure is transient
+// (Discord's CDN or hcpd not answering, a 5xx) before it is given up as
+// "[file not bridged]" (or, when hcpd is the trouble, the message waits).
+const importTries = 3
+
+// importAttachment copies a Discord attachment to hcpd, trying again with
+// backoff after a transient failure.
 func (b *Bridge) importAttachment(ctx context.Context, a discordapi.Attachment) (hcp.FileRef, error) {
+	wait := b.minBackoff()
+	for try := 1; ; try++ {
+		f, err := b.importOnce(ctx, a)
+		if err == nil || !transient(err) || try == importTries || ctx.Err() != nil {
+			return f, err
+		}
+		b.log.Printf("attachment %s: %v; trying again in %v", a.Filename, err, wait)
+		if sleepCtx(ctx, wait) != nil {
+			return f, ctx.Err()
+		}
+		wait *= 2
+	}
+}
+
+func (b *Bridge) importOnce(ctx context.Context, a discordapi.Attachment) (hcp.FileRef, error) {
 	if a.Size > b.cfg.MaxFileBytes {
 		return hcp.FileRef{}, fmt.Errorf("%d bytes is over the limit", a.Size)
 	}
