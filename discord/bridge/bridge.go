@@ -153,6 +153,9 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	}, nil
 }
 
+// Close releases the state without running (Run closes it itself).
+func (b *Bridge) Close() error { return b.st.Close() }
+
 // Gateway exposes the Discord session (tests read its counters).
 func (b *Bridge) Gateway() *discordapi.Gateway { return b.gw }
 
@@ -162,7 +165,11 @@ func (b *Bridge) State() *state.Store { return b.st }
 // Run bridges until ctx ends or something fatal happens. If hcpd isn't up
 // yet (or answers with a server error), it waits for it, trying again with
 // backoff; a refused token or a wrong registration ends it at once.
+//
+// Run closes the state (releasing its lock) when it returns, after its
+// goroutines have stopped; a Bridge runs once.
 func (b *Bridge) Run(ctx context.Context) error {
+	defer b.st.Close()
 	min := b.minBackoff()
 	for backoff := min; ; {
 		err := b.hello(ctx)
@@ -183,11 +190,20 @@ func (b *Bridge) Run(ctx context.Context) error {
 			backoff = 60 * min
 		}
 	}
+	var wg sync.WaitGroup
+	defer wg.Wait() // after cancel, before closing the state
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	errs := make(chan error, 3)
-	go func() { errs <- b.gw.Run(ctx) }()
-	go func() { errs <- b.discordLoop(ctx) }()
+	spawn := func(f func(context.Context) error) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			errs <- f(ctx)
+		}()
+	}
+	spawn(b.gw.Run)
+	spawn(b.discordLoop)
 
 	select {
 	case <-b.ready:
@@ -201,7 +217,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			b.log.Printf("link %s: %v", l.Channel, err)
 		}
 	}
-	go func() { errs <- b.hcpLoop(ctx) }()
+	spawn(b.hcpLoop)
 	err := <-errs
 	cancel()
 	return err

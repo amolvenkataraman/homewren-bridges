@@ -4,6 +4,7 @@ package state
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -53,6 +54,7 @@ func TestMigrateVersion1(t *testing.T) {
 		if u := s.User("555555555555555555"); u == nil || u.Addr != "discord/555555555555555555" || u.Name != "Charlie (Discord)" || u.Avatar != "abc" {
 			t.Errorf("user %+v", u)
 		}
+		defer s.Close()
 		if m := s.Message("444444444444444444"); m == nil || m.Author != "discord/555555555555555555" || m.HCP != "m_0001" {
 			t.Errorf("message %+v", m)
 		}
@@ -170,4 +172,26 @@ func TestJournal(t *testing.T) {
 	if st, _ := os.Stat(path + ".journal"); st.Mode().Perm() != 0o600 {
 		t.Errorf("journal mode %v", st.Mode())
 	}
+}
+
+// One bridge per state file: a second Open fails clearly until the first
+// is closed.
+func TestLock(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Open(path); !errors.Is(err, ErrLocked) || !strings.Contains(err.Error(), path) {
+		t.Fatalf("second open: %v", err)
+	}
+	s.Close()
+	if err := s.SetCursor(5); err == nil {
+		t.Fatal("a change after Close")
+	}
+	s2, err := Open(path)
+	if err != nil {
+		t.Fatalf("after close: %v", err)
+	}
+	s2.Close()
 }

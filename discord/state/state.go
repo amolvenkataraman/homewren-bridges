@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 )
 
 // Portal links one Discord channel to one HCP conversation of the bridge's
@@ -81,7 +82,14 @@ type Store struct {
 	journal  *os.File // path + ".journal": changes since the snapshot
 	jsize    int64    // its length
 	snapSize int64    // the snapshot's length when last written
+	lock     *os.File // path + ".lock", flocked while the store is open
+	closed   bool
 }
+
+// ErrLocked means another process (or another Store in this one) has the
+// state open: two bridges on one state file would post everything twice
+// and corrupt the journal.
+var ErrLocked = errors.New("in use by another hcp-discord")
 
 // change is one journal line: exactly one field is set.
 type change struct {
@@ -100,7 +108,31 @@ var minCompact int64 = 1 << 20
 
 // Open loads the snapshot and replays the journal, or starts empty if
 // there is neither.
+//
+// It takes an exclusive lock (flock) on path + ".lock" first, held until
+// Close, so a second bridge on the same state fails with ErrLocked.
 func Open(path string) (*Store, error) {
+	lf, err := os.OpenFile(path+".lock", os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(lf.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		lf.Close()
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			return nil, fmt.Errorf("state %s: %w (it holds %s.lock); stop the other one first", path, ErrLocked, path)
+		}
+		return nil, fmt.Errorf("state %s: locking: %w", path, err)
+	}
+	s, err := open(path)
+	if err != nil {
+		lf.Close()
+		return nil, err
+	}
+	s.lock = lf
+	return s, nil
+}
+
+func open(path string) (*Store, error) {
 	s := &Store{path: path, f: file{Version: version, Portals: map[string]*Portal{}, Messages: map[string]*Message{}, Users: map[string]*User{}}}
 	b, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
@@ -172,17 +204,28 @@ func (s *Store) replay() error {
 	return nil
 }
 
-// Close closes the journal.
+// Close closes the journal and releases the lock. Changes after it fail.
 func (s *Store) Close() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.journal == nil {
+	if s.closed {
 		return nil
 	}
-	err := s.journal.Close()
-	s.journal = nil
+	s.closed = true
+	var err error
+	if s.journal != nil {
+		err = s.journal.Close()
+		s.journal = nil
+	}
+	if s.lock != nil {
+		s.lock.Close() // releases the flock
+		s.lock = nil
+	}
 	return err
 }
+
+// errClosed: a change after Close.
+var errClosed = errors.New("state: closed")
 
 // apply makes one change in memory. Call with mu held (or while opening).
 func (s *Store) apply(c change) {
@@ -227,6 +270,9 @@ func (s *Store) apply(c change) {
 // commit applies a change and makes it durable: one synced journal line,
 // and now and then a new snapshot. Call with mu held.
 func (s *Store) commit(c change) error {
+	if s.closed {
+		return errClosed
+	}
 	s.apply(c)
 	if s.journal == nil {
 		return s.save()

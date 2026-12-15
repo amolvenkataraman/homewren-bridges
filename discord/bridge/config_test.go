@@ -3,9 +3,13 @@
 package bridge
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+
+	"hcp-bridges/discord/state"
 )
 
 // A config from the address-range model (made-up values) still loads:
@@ -34,4 +38,23 @@ func TestLoadOldConfig(t *testing.T) {
 	if _, err := LoadConfig(bad); err == nil {
 		t.Fatal("an unknown field loaded")
 	}
+}
+
+// A second bridge on the same state fails at once, saying why; once the
+// first is closed, it can start.
+func TestSingleInstance(t *testing.T) {
+	cfg := Config{HCPURL: "http://127.0.0.1:1/v1", HCPToken: "t", DiscordToken: "d", State: filepath.Join(t.TempDir(), "state.json")}
+	first, err := New(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(cfg, nil); !errors.Is(err, state.ErrLocked) || !strings.Contains(err.Error(), "in use by another hcp-discord") {
+		t.Fatalf("second instance: %v", err)
+	}
+	first.Close()
+	again, err := New(cfg, nil)
+	if err != nil {
+		t.Fatalf("after the first closed: %v", err)
+	}
+	again.Close()
 }
