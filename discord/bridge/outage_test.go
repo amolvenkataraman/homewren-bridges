@@ -3,6 +3,9 @@
 package bridge_test
 
 import (
+	"context"
+	"log"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -83,4 +86,35 @@ func TestHCPDOutage(t *testing.T) {
 		}
 		return false
 	})
+}
+
+// The bridge starts before hcpd: it waits for it rather than exiting, and
+// works once it is up. A token hcpd refuses still ends it at once.
+func TestStartBeforeHCPD(t *testing.T) {
+	shortRetries(t)
+	r := newRig(t)
+	general := r.fake.AddChannel("general")
+	r.cfg.Links = []bridge.Link{{Channel: general.ID}}
+	r.s.kill()
+	go func() {
+		time.Sleep(2 * time.Second)
+		r.s.launch()
+	}()
+	r.start() // fails if Run returns
+	var portal *conv
+	waitFor(t, "the #general portal", func() bool { portal = r.alice.findConv("#general"); return portal != nil })
+	r.stop()
+
+	bad := r.cfg
+	bad.HCPToken = "hcp_bridge_not_a_real_token"
+	bad.State = filepath.Join(t.TempDir(), "state.json")
+	b, err := bridge.New(bad, log.New(testLog{t}, "bridge: ", 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := b.Run(ctx); err == nil || ctx.Err() != nil || !strings.Contains(err.Error(), "401") {
+		t.Fatalf("a refused token: %v", err)
+	}
 }

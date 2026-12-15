@@ -159,8 +159,57 @@ func (b *Bridge) Gateway() *discordapi.Gateway { return b.gw }
 // State exposes the mapping table.
 func (b *Bridge) State() *state.Store { return b.st }
 
-// Run bridges until ctx ends or something fatal happens.
+// Run bridges until ctx ends or something fatal happens. If hcpd isn't up
+// yet (or answers with a server error), it waits for it, trying again with
+// backoff; a refused token or a wrong registration ends it at once.
 func (b *Bridge) Run(ctx context.Context) error {
+	min := b.minBackoff()
+	for backoff := min; ; {
+		err := b.hello(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !transient(err) {
+			return err
+		}
+		b.log.Printf("waiting for hcpd: %v; trying again in %v", err, backoff)
+		if sleepCtx(ctx, backoff) != nil {
+			return ctx.Err()
+		}
+		if backoff *= 2; backoff > 60*min {
+			backoff = 60 * min
+		}
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	errs := make(chan error, 3)
+	go func() { errs <- b.gw.Run(ctx) }()
+	go func() { errs <- b.discordLoop(ctx) }()
+
+	select {
+	case <-b.ready:
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	for _, l := range b.cfg.Links {
+		if _, err := b.link(ctx, l.Channel, ""); err != nil {
+			b.log.Printf("link %s: %v", l.Channel, err)
+		}
+	}
+	go func() { errs <- b.hcpLoop(ctx) }()
+	err := <-errs
+	cancel()
+	return err
+}
+
+// hello checks the bridge's registration with hcpd, declares what it
+// carries and, the first time, starts the event cursor at now.
+func (b *Bridge) hello(ctx context.Context) error {
 	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
 		return fmt.Errorf("hcp: %w", err)
 	}
@@ -187,28 +236,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			return err
 		}
 	}
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	errs := make(chan error, 3)
-	go func() { errs <- b.gw.Run(ctx) }()
-	go func() { errs <- b.discordLoop(ctx) }()
-
-	select {
-	case <-b.ready:
-	case err := <-errs:
-		return err
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-	for _, l := range b.cfg.Links {
-		if _, err := b.link(ctx, l.Channel, ""); err != nil {
-			b.log.Printf("link %s: %v", l.Channel, err)
-		}
-	}
-	go func() { errs <- b.hcpLoop(ctx) }()
-	err := <-errs
-	cancel()
-	return err
+	return nil
 }
 
 // errNotText: only a server's text channels become group portals.
