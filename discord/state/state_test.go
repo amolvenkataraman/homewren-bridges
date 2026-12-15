@@ -7,8 +7,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // A version 1 file (the address-range model, made-up values) loads: dc.<id>
@@ -226,4 +228,87 @@ func TestPending(t *testing.T) {
 		t.Fatal("unlinking kept it")
 	}
 	s.Close()
+}
+
+// sf is a snowflake from a time.
+func sf(t time.Time) string {
+	return strconv.FormatUint(uint64(t.UnixMilli()-discordEpoch)<<22, 10)
+}
+
+// Pruning drops mappings older than MaxAge and beyond MaxPerChannel per
+// channel (newest kept), but never a channel's newest message from
+// Discord; the result survives a reopen.
+func TestPrune(t *testing.T) {
+	defer func(n int) { MaxPerChannel = n }(MaxPerChannel)
+	MaxPerChannel = 3
+	now := time.Now()
+	day := 24 * time.Hour
+	path := filepath.Join(t.TempDir(), "state.json")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	put := func(ch string, age time.Duration, inbound bool) string {
+		id := sf(now.Add(-age))
+		m := Message{Discord: id, Channel: ch, HCP: "m_" + id, Conv: "c_" + ch}
+		if inbound {
+			m.Author = "discord/9"
+		}
+		if err := s.PutMessage(m); err != nil {
+			t.Fatal(err)
+		}
+		return id
+	}
+	// Channel 1: busy and recent; the newest from Discord is the oldest.
+	in1 := put("1", 5*day, true)
+	var recent []string
+	for i := 0; i < 5; i++ {
+		recent = append(recent, put("1", time.Duration(i)*time.Hour, false))
+	}
+	// Channel 2: idle for 40 days.
+	old2 := put("2", 41*day, false)
+	in2 := put("2", 40*day, true)
+	// A pending post from long ago.
+	s.PutPending(Pending{HCP: "m_lost", Channel: "1", After: sf(now.Add(-35 * day))})
+	s.PutPending(Pending{HCP: "m_now", Channel: "1", After: sf(now)})
+
+	n, err := s.Prune(now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	check := func(s *Store) {
+		t.Helper()
+		keep := map[string]bool{in1: true, recent[0]: true, recent[1]: true, recent[2]: true, in2: true}
+		for _, id := range append([]string{in1, old2, in2}, recent...) {
+			if got := s.Message(id) != nil; got != keep[id] {
+				t.Errorf("message %s kept %v, want %v", id, got, keep[id])
+			}
+			if got := s.MessageByHCP("m_"+id) != nil; got != keep[id] {
+				t.Errorf("by HCP %s kept %v, want %v", id, got, keep[id])
+			}
+		}
+		if s.Pending("m_lost") != nil || s.Pending("m_now") == nil {
+			t.Error("pending posts")
+		}
+		if li := s.LastInbound(); li["1"] != in1 || li["2"] != in2 {
+			t.Errorf("catch-up bases %v", li)
+		}
+	}
+	if n != 4 {
+		t.Errorf("dropped %d, want 4", n)
+	}
+	check(s)
+	if st, err := os.Stat(path + ".journal"); err != nil || st.Size() != 0 {
+		t.Errorf("journal not emptied: %v", err)
+	}
+	if n, _ := s.Prune(now); n != 0 {
+		t.Errorf("pruned again: %d", n)
+	}
+	s.Close()
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	check(s)
 }

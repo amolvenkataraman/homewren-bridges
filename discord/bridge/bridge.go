@@ -223,7 +223,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	defer wg.Wait() // after cancel, before closing the state
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, 3)
+	errs := make(chan error, 4)
 	spawn := func(f func(context.Context) error) {
 		wg.Add(1)
 		go func() {
@@ -231,6 +231,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			errs <- f(ctx)
 		}()
 	}
+	spawn(b.pruneLoop)
 	spawn(b.gw.Run)
 	spawn(b.discordLoop)
 
@@ -250,6 +251,20 @@ func (b *Bridge) Run(ctx context.Context) error {
 	err := <-errs
 	cancel()
 	return err
+}
+
+// pruneLoop caps the mapping table (state.Prune): at start, then daily.
+func (b *Bridge) pruneLoop(ctx context.Context) error {
+	for {
+		if n, err := b.st.Prune(time.Now()); err != nil {
+			b.log.Printf("pruning the mapping table: %v", err)
+		} else if n > 0 {
+			b.log.Printf("pruned %d old message mappings", n)
+		}
+		if sleepCtx(ctx, 24*time.Hour) != nil {
+			return ctx.Err()
+		}
+	}
 }
 
 // hello checks the bridge's registration with hcpd, declares what it

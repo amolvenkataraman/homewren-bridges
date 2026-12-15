@@ -9,15 +9,19 @@ package state
 
 import (
 	"bytes"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 )
 
 // Portal links one Discord channel to one HCP conversation of the bridge's
@@ -499,6 +503,92 @@ func (s *Store) DeleteMessage(discord string) error {
 		return nil
 	}
 	return s.commit(change{DeleteMessage: discord})
+}
+
+// The mapping table is pruned (Prune) to the messages of the last MaxAge,
+// and at most MaxPerChannel per channel, newest first: edits, deletes,
+// reactions and replies to older messages are rare, and past them each
+// message would cost about 250 bytes of memory and snapshot for ever. Each
+// channel's newest message from Discord is always kept: the catch-up after
+// a restart starts there.
+var (
+	MaxAge        = 30 * 24 * time.Hour
+	MaxPerChannel = 10000
+)
+
+// discordEpoch is 2015-01-01 in Unix milliseconds: a snowflake is the
+// milliseconds since then, shifted left 22 bits.
+const discordEpoch = 1420070400000
+
+// idTime is when a Discord id was made (false if it isn't a snowflake).
+func idTime(id string) (time.Time, bool) {
+	n, err := strconv.ParseUint(id, 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	return time.UnixMilli(int64(n>>22) + discordEpoch), true
+}
+
+// cmpIDs orders snowflakes as numbers.
+func cmpIDs(a, b string) int {
+	if len(a) != len(b) {
+		return cmp.Compare(len(a), len(b))
+	}
+	return strings.Compare(a, b)
+}
+
+// Prune drops message mappings older than MaxAge (by their Discord ids)
+// and those beyond the newest MaxPerChannel of a channel, keeping each
+// channel's newest message from Discord, and pending posts older than
+// MaxAge. If it dropped any, it writes a new snapshot and empties the
+// journal. It returns how many it dropped.
+func (s *Store) Prune(now time.Time) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, errClosed
+	}
+	cutoff := now.Add(-MaxAge)
+	byChannel := map[string][]string{}
+	for id, m := range s.f.Messages {
+		byChannel[m.Channel] = append(byChannel[m.Channel], id)
+	}
+	dropped := 0
+	for _, ids := range byChannel {
+		slices.SortFunc(ids, func(a, b string) int { return cmpIDs(b, a) }) // newest first
+		inbound := ""
+		for _, id := range ids {
+			if s.f.Messages[id].Author != "" {
+				inbound = id
+				break
+			}
+		}
+		for i, id := range ids {
+			if id == inbound {
+				continue
+			}
+			t, ok := idTime(id)
+			if i < MaxPerChannel && (!ok || !t.Before(cutoff)) {
+				continue
+			}
+			delete(s.byHCP, s.f.Messages[id].HCP)
+			delete(s.f.Messages, id)
+			dropped++
+		}
+	}
+	for id, p := range s.f.Pending {
+		if t, ok := idTime(p.After); ok && t.Before(cutoff) {
+			delete(s.f.Pending, id)
+			dropped++
+		}
+	}
+	if dropped == 0 {
+		return 0, nil
+	}
+	if s.journal == nil {
+		return dropped, s.save()
+	}
+	return dropped, s.compact()
 }
 
 // Pending by HCP message id, or nil.
