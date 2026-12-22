@@ -351,6 +351,8 @@ path), or send it to the bridge in its chat with the text `greeting home`.
 Only voicemail is ever recorded, never a call. A recording waits in
 `state_dir` (mode 0600) while your server is down, and is deleted once
 delivered. Messages under a second and a half are dropped.
+One that your server refuses is tried for three days; then its name ends in
+`.refused` and the bridge leaves it alone. It is an ordinary WAV file.
 
 ## Texts
 
