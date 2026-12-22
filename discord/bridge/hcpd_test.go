@@ -112,6 +112,7 @@ func startHCPD(t *testing.T) *server {
 		"HCP_ALLOW_REGISTER=true",
 		"HCP_DATA_DIR="+t.TempDir(),
 		"HCP_PUBLIC_URL="+base,
+		"HCP_CALLS=off", "HCP_ALLOW_REGISTER=true", // the default media port may be taken by a real server
 	)
 	admin := exec.Command(hcpdBin, "-create-admin", "alice")
 	admin.Env, admin.Stdin = env, strings.NewReader("alice-password\n")

@@ -1,6 +1,6 @@
 # built binaries (build with -o into a separate folder)
 /discord/hcp-discord
-/matrix/hcp-matrix
+/phone/hcp-phone
 /loopback/hcp-loopback
 /bots/lists/lists
 *.exe
