@@ -115,10 +115,13 @@ All settings of a line, with their defaults:
 | `sip.off`, `texts.off` | `false` | texts only, or calls only |
 | `texts.account`, `key_id`, `messaging_service` | | see each provider |
 | `texts.poll` | 10 to 30 s | how often to ask for texts |
-| `max_calls` | 2 | at the same time |
+| `max_calls` | 3 | at the same time; the last one is only for calling out |
 | `max_calls_per_day`, `max_minutes_per_day`, `max_texts_per_day` | 50, 300, 200 | outgoing |
+| `max_minutes_in_per_day` | 600 | incoming, voicemail included |
+| `max_voicemail_minutes_per_day` | 60 | |
 | `max_call_minutes` | 240 | one call |
-| `allow_international`, `allow_premium` | `false` | `allow_prefixes: ["+44"]` opens single countries |
+| `allow_international`, `allow_premium` | `false` | see "Numbers it won't call" |
+| `allow_prefixes` | none | `["+44"]` opens single countries |
 | `cost` | the provider's price below | `{"out_per_minute": 0.005, "in_per_minute": 0.0032, "currency": "USD"}`, for the estimates in the apps |
 | `voicemail` | on | see "Voicemail" |
 
@@ -224,12 +227,50 @@ only. It must offer TLS, SRTP (SDES, AES_CM_128_HMAC_SHA1_80) and G.711.
 
 - **Turn the provider's own voicemail off**, and any "forward when not
   registered" you don't want. Otherwise it may answer before you do.
-- Set a **spending limit** and turn off automatic refills. The bridge's caps
+- Set the limits under "What limits the cost" below. The bridge's caps
   protect against a leaked bridge token, not against a leaked SIP password.
 - **Texting US numbers needs 10DLC registration**, from Canadian numbers too.
   Until it is done, texts to the US are refused and the app shows why.
   Twilio takes sole proprietors in the US and Canada; for Canadians at
   Telnyx, ask their support first. Receiving needs no registration.
+
+## What limits the cost
+
+The bridge counts minutes before they are used and on disk, so calls at the
+same time or a crash can't get past a day's cap. Days are UTC. When a cap is
+reached it writes to you, and callers get a busy signal and show up as missed
+calls. When you hang up while the provider can't be reached, it repeats the
+hangup until the provider confirms it, for a day and over restarts, and tells
+you after two minutes that a call may still be running.
+
+**One thing it can't do:** if your home loses its internet or power during a
+call and it *stays* away, nothing at home can end that call. The bridge asks
+the provider for a session timer of three minutes (RFC 4028): a provider that
+takes part ends a call nobody confirms any more. We have not seen any of the
+three do it on a real account. Without it the call ends when the other person
+hangs up, or at the provider's own limit. So set these at the provider:
+
+- **A maximum call length.** VoIP.ms: *Account Settings*, "Max. Call Time",
+  one for the US and Canada and one for international calls (from their wiki;
+  not tried). Twilio ends every call after four hours; for less, put `timeLimit`
+  (seconds) in both TwiML Bins: `<Dial timeLimit="7200" …>`. Telnyx: we found no
+  such setting for SIP connections in its documents; ask support.
+- **A spending limit.** Telnyx: the daily limit in the Outbound Voice Profile
+  (it resets at midnight UTC); also set its highest price a minute and number of
+  calls at once.
+- **Prepaid, with automatic refill off.** The balance is then the most you can lose.
+
+### Numbers it won't call
+
+Emergency numbers, always. Unless you allow them, also other countries and the
+Caribbean +1 codes (`allow_international`, or one country with
+`allow_prefixes`), and numbers that can cost far more than their country
+(`allow_premium`): 900 and 976, codes that belong to no place (500 and its
+relatives, 600, 700, 710), satellite phones and international networks (+870,
++881, +882, +883), and countries' paid ranges that we know of, such as +44 9
+and +49 900. `allow_international` and a country's prefix don't open that last
+group; naming the range itself does (`"+44906"`). The list can't be
+complete: the provider's limits are the last guard.
 
 ## What it costs
 
@@ -269,9 +310,16 @@ Sources: [Telnyx messaging](https://telnyx.com/pricing/messaging),
   someone, with an optional number of minutes a day. The owner can remove
   them. They can call from the line and take calls the owner passes on, in
   chats of their own. They can't text, and see none of the owner's chats,
-  texts or call log. Taking someone off ends their call at once. The owner
-  and admins see who used a line, how long and about what it cost, but not the
-  numbers; the person is told that.
+  texts or call log. Taking someone off ends their call at once. In the apps
+  the owner and admins see who used a line, how long and about what it cost,
+  without the numbers. **That doesn't make the numbers a secret:** the bridge
+  has to dial them, so whoever holds its token or runs its computer can see
+  them, and they are on the provider's bill. The person is told that. The
+  bridge deletes the number once the call's end is confirmed; its state file
+  loses the last trace when it is next tidied, at the latest at a restart.
+- **Strangers.** If your contact rules hold strangers as requests, nothing
+  rings: the missed call and any voicemail wait in your requests. Someone you
+  declined gets a busy signal.
 - **Transfer.** *Ask first* puts the caller on hold while you talk, then you
   hand the call over or take it back. *Transfer now* rings the other person
   at once. If they decline or don't answer, the call comes back to you, and
@@ -309,7 +357,13 @@ delivered. Messages under a second and a half are dropped.
   bridge looks for the text there before it tries again. If it can't tell, it marks it as not delivered.
 - After an outage it brings over what came in the meantime, up to
   `catchup_max_age` (`"72h"`), and says so when there may be more.
-- Write to the bridge itself for `status`, `use home for +1 415 555 0123`
+- A text your server won't take (its sender is declined or refused by your
+  contact rules, say) is skipped, and the bridge tells you, for declined
+  senders at most once a day. `refused` lists them; the provider still has the text.
+  A picture that is too big for your server is left out, and the text says so.
+- Texts from codes, names and e-mail gateways (7726, MYBANK) arrive too, but
+  can't be answered.
+- Write to the bridge itself for `status`, `refused`, `use home for +1 415 555 0123`
   (which line texts someone) and `greeting home`.
 
 ### Webhooks (optional)
@@ -406,7 +460,7 @@ text from being sent twice.
 
 If a token or password leaks: a new bridge token comes from *Settings ›
 Bridges* and ends the old one at once. With a stolen bridge token someone can
-read and write the owner's phone chats, but can't call or text from
+read and write the owner's phone chats, see each number called while the call is on, but can't call or text from
 the number (that needs the provider's secrets), and can't join other calls at
 home. A leaked SIP password or API key can cost money: change it at the
 provider.

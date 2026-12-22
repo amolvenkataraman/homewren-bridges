@@ -184,10 +184,7 @@ func (l *Line) bye(d *Dialog, peer string) (done bool, err error) {
 		case c >= 200 && c < 300:
 			return true, nil
 		case c == 481 || c == 404 || c == 410 || c == 604: // it has no such call; another server may
-			l.mu.Lock()
-			one := d.Peer == peer || len(l.peers) < 2
-			l.mu.Unlock()
-			if one {
+			if d.Peer == peer || len(l.peersOf(d)) < 2 {
 				return true, nil
 			}
 		}

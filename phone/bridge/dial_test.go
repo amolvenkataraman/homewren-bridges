@@ -5,6 +5,8 @@ package bridge
 import (
 	"io"
 	"log"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -14,7 +16,9 @@ import (
 // The news that a call is to be dialled can come twice, or after its end:
 // it is placed once.
 func TestDialledOnce(t *testing.T) {
-	b, err := New(Config{HCPURL: "http://127.0.0.1:1/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
+	s := httptest.NewServer(http.NotFoundHandler())
+	defer s.Close()
+	b, err := New(Config{HCPURL: s.URL + "/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
 		SIP: SIPConfig{Server: "127.0.0.2", User: "u", Password: "p"}, MaxCallsPerDay: 9}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)

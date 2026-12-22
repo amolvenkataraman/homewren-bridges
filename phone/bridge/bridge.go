@@ -443,6 +443,9 @@ func (b *Bridge) onOpen(ctx context.Context, o hcp.Open) {
 	case o.Shared:
 		if err = b.person(ctx, n); err == nil {
 			addr = addrOf(n)
+			if !b.st.Get("portal/"+n, new(string)) { // not the owner's contact: whom others call isn't kept
+				b.st.Delete("user/" + n)
+			}
 		}
 	default:
 		conv, err = b.portal(ctx, n, o.ID)
