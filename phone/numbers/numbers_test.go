@@ -14,7 +14,7 @@ func TestParse(t *testing.T) {
 			t.Errorf("Parse(%q) = %q, %v", in, got, err)
 		}
 	}
-	for _, in := range []string{"", "bob", "555-0123", "115 555 0123", "+1415555012", "+0123456789", "12345", "415 555 0123 x9"} {
+	for _, in := range []string{"", "bob", "555-0123", "115 555 0123", "+1415555012", "+0123456789", "12345", "415 555 0123 x9", "411 555 0123", "+19115550123"} {
 		if got, err := Parse(in); err != ErrNumber {
 			t.Errorf("Parse(%q) = %q, %v", in, got, err)
 		}
@@ -34,9 +34,25 @@ func TestParse(t *testing.T) {
 
 func TestClassify(t *testing.T) {
 	for n, want := range map[string]Kind{"+14155550123": Ordinary, "+16045550123": Ordinary, "+18005550123": Ordinary,
-		"+19005550123": Premium, "+14159760123": Premium, "+18765550123": International, "+442079460123": International} {
+		"+19005550123": Premium, "+14159760123": Premium, "+18765550123": International,
+		"+15005550123": Premium, "+15335550123": Premium, "+16005550123": Premium, "+17005550123": Premium, "+15105550123": Ordinary,
+		"+870773100000": Premium, "+88165550123": Premium, "+88213000000": Premium, "+883510000000": Premium, "+449098790000": Premium,
+		"+61190055501": Premium, "+390655501234": International, "+442079460123": International} {
 		if got := Classify(n); got != want {
 			t.Errorf("%s: %v", n, got)
+		}
+	}
+}
+
+func TestSender(t *testing.T) {
+	for in, want := range map[string][2]string{
+		"+14155550123": {"+14155550123", ""}, "12345": {"12345", ""}, "7726": {"7726", "7726"}, "911": {"911", "911"},
+		"MYBANK": {"from-mybank", "MYBANK"}, "bob@example.com": {"from-bob-example.com", "bob@example.com"}, "": {"from-unknown", "Unknown sender"},
+		"My Bank\n": {"from-my-bank", "My Bank"},
+	} {
+		id, name := Sender(in)
+		if id != want[0] || name != want[1] || Answerable(id) != (name == "") {
+			t.Errorf("Sender(%q) = %q, %q", in, id, name)
 		}
 	}
 }

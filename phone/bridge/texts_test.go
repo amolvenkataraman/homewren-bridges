@@ -282,7 +282,7 @@ func TestGroupAndGap(t *testing.T) {
 	r.txt.Receive(faketext.Message{From: friend, To: line, Text: "fresh"})
 	r.start()
 	r.alice.got("the fresh one", says("fresh"))
-	r.alice.got("a note about the gap", func(m message) bool { return strings.Contains(m.Text(), "weren't brought over") })
+	r.alice.got("a note about the gap", func(m message) bool { return strings.Contains(m.Text(), "may be missing here") })
 	if r.alice.count(says("too old")) != 0 {
 		t.Error("the limit didn't hold")
 	}

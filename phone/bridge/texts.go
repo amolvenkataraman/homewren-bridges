@@ -6,17 +6,14 @@ import (
 	"context"
 	"crypto/subtle"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"time"
 
 	"hcp-bridges/phone/hcp"
-	"hcp-bridges/phone/numbers"
 	"hcp-bridges/phone/texts"
 )
 
@@ -39,6 +36,7 @@ type outText struct {
 	Looks   int       `json:"looks,omitempty"` // how often we looked for it there
 	ID      string    `json:"id,omitempty"`    // the provider's, once accepted
 	Checked int       `json:"checked,omitempty"`
+	Offers  []string  `json:"offers,omitempty"` // where its files are published: the same for every try
 }
 
 func (b *Bridge) queueText(number string, m *hcp.Message) error {
@@ -162,13 +160,20 @@ func (l *line) finishOut(ctx context.Context, o *outText, status, why string) er
 // went out after all: providers take a moment to list it.
 var lookAfter = []time.Duration{5 * time.Second, 15 * time.Second, 45 * time.Second}
 
+func tooLong(o *outText) string {
+	if !o.Tried.IsZero() {
+		return "The phone company couldn't be reached for too long, and didn't say whether this text went out. Ask before you send it again."
+	}
+	return "The phone company couldn't be reached for too long. Send it again if it still matters."
+}
+
 func (l *line) sendOne(ctx context.Context, o *outText) error {
 	b, key := l.b, "out/"+o.Msg
 	if o.ID != "" { // accepted; only the server doesn't know yet
 		return l.finishOut(ctx, o, "sent", "")
 	}
 	if time.Since(o.At) > time.Duration(b.cfg.CatchUpMaxAge) {
-		return l.finishOut(ctx, o, "failed", "The phone company couldn't be reached for too long. Send it again if it still matters.")
+		return l.finishOut(ctx, o, "failed", tooLong(o))
 	}
 	if err := l.allowed(o.To, true); err != nil {
 		return l.finishOut(ctx, o, "failed", err.Error())
@@ -185,7 +190,7 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 		return l.finishOut(ctx, o, "failed", "There is nothing in it a text can carry.")
 	}
 	if !o.Tried.IsZero() { // it may have gone out before
-		out.At = o.Tried
+		out.At, out.Again = o.Tried, true
 		for ; o.Looks < len(lookAfter); o.Looks++ {
 			if err := sleepCtx(ctx, time.Until(o.Tried.Add(b.short(lookAfter[o.Looks])))); err != nil {
 				return err
@@ -226,6 +231,9 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 	case errors.As(err, &unsure), ctx.Err() != nil:
 		return err // Tried stays: look before sending again
 	}
+	if out.Again { // this try didn't, but an earlier one may have
+		return err
+	}
 	o.Tried = time.Time{} // it surely didn't go out
 	if e := l.spend(use{Texts: -1}); e != nil {
 		return e
@@ -251,7 +259,7 @@ func (l *line) attach(ctx context.Context, o *outText, out *texts.Out) error {
 	if err != nil {
 		return err
 	}
-	for _, f := range m.Files {
+	for i, f := range m.Files {
 		if f.Size > maxFile {
 			return &texts.Refused{Why: "The picture or file is too big for a text."}
 		}
@@ -267,7 +275,15 @@ func (l *line) attach(ctx context.Context, o *outText, out *texts.Out) error {
 			if l.b.cfg.Webhook.Listen == "" {
 				return &texts.Refused{Why: l.texts.Name() + " only sends pictures it can fetch from the internet, and this server isn't reachable from there. Send the text without the picture."}
 			}
-			x.URL = l.b.publish(data, mime)
+			// Telnyx takes a second try for the same text only if it asks
+			// for exactly the same.
+			if i >= len(o.Offers) {
+				o.Offers = append(o.Offers, randomID()+randomID())
+				if err := l.b.st.Put("out/"+o.Msg, o); err != nil {
+					return err
+				}
+			}
+			x.URL = l.b.publish(o.Offers[i], data, mime)
 		}
 		out.Files = append(out.Files, x)
 	}
@@ -319,188 +335,6 @@ func (l *line) settled(msg, id string) error {
 	return errors.Join(l.b.st.Delete("sent/"+msg), l.b.st.Delete("id/"+l.ID+"/"+id))
 }
 
-// --- receiving ---
-
-func (l *line) setBad(err error) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.bad = ""
-	if err != nil {
-		l.bad = err.Error()
-	}
-}
-
-func (l *line) textsBad() string { l.mu.Lock(); defer l.mu.Unlock(); return l.bad }
-
-// overlap is how far back each poll looks again: texts can show up in a
-// provider's list later than they were received.
-const overlap = 15 * time.Minute
-
-// pollLoop asks the provider for received texts, over and over. It is all
-// that is needed: nothing has to reach this server.
-func (l *line) pollLoop(ctx context.Context) error {
-	key := "polled/" + l.ID
-	if !l.b.st.Get(key, new(time.Time)) { // the first time: what's new from now on
-		if err := l.b.st.Put(key, time.Now().UTC()); err != nil {
-			return err
-		}
-	}
-	every := time.Duration(l.Texts.Poll)
-	for wait := time.Duration(0); ; {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-l.poll:
-		case <-time.After(wait):
-		}
-		wait = every
-		if err := l.pollOnce(ctx, key); err != nil && ctx.Err() == nil {
-			l.b.log.Printf("line %s: asking for texts: %v", l.ID, err)
-			l.setBad(err)
-			wait = max(every, l.b.short(time.Minute)) // don't hammer
-		}
-	}
-}
-
-func (l *line) pollOnce(ctx context.Context, key string) error {
-	var last time.Time
-	l.b.st.Get(key, &last)
-	now := time.Now().UTC()
-	since, oldest := last.Add(-overlap), now.Add(-time.Duration(l.b.cfg.CatchUpMaxAge))
-	if since.Before(oldest) {
-		since = oldest
-	}
-	batch, err := l.texts.Poll(ctx, since, l.seen)
-	if err != nil {
-		return err
-	}
-	if err := l.receive(ctx, batch); err != nil {
-		return err
-	}
-	if last.Before(oldest) {
-		text := fmt.Sprintf("Texts to %s from %s to %s weren't brought over: the bridge was away longer than its catch-up limit. Look for them at %s.",
-			l.Label, last.Format("2 Jan 15:04"), oldest.Format("2 Jan 15:04 MST"), l.texts.Name())
-		if err := l.b.tell(ctx, "gap:"+l.ID+":"+last.Format(time.RFC3339), text); err != nil {
-			return err
-		}
-	}
-	l.setBad(nil)
-	l.forgetSeen(oldest)
-	return l.b.st.Put(key, now)
-}
-
-func (l *line) seenKey(id string) string { return "in/" + l.ID + "/" + id }
-
-func (l *line) seen(id string) bool { return l.b.st.Get(l.seenKey(id), new(time.Time)) }
-
-// forgetSeen drops ids too old to be listed again.
-func (l *line) forgetSeen(oldest time.Time) {
-	for _, k := range l.b.st.Keys("in/" + l.ID + "/") {
-		var at time.Time
-		if l.b.st.Get(k, &at) && at.Before(oldest.Add(-48*time.Hour)) {
-			l.b.st.Delete(k)
-		}
-	}
-}
-
-// receive brings a batch home. It returns an error when the server didn't
-// take all of it: the same texts then come again.
-func (l *line) receive(ctx context.Context, batch texts.Batch) error {
-	l.recv.Lock()
-	defer l.recv.Unlock()
-	// Providers list the newest first, some with times in whole seconds:
-	// turned around first, texts of the same second stay in order.
-	slices.Reverse(batch.In)
-	slices.SortStableFunc(batch.In, func(a, b texts.In) int { return a.At.Compare(b.At) })
-	for _, in := range batch.In {
-		if l.seen(in.ID) {
-			continue
-		}
-		if err := l.receiveOne(ctx, in); err != nil {
-			return err
-		}
-		if err := l.b.st.Put(l.seenKey(in.ID), time.Now().UTC()); err != nil {
-			return err
-		}
-	}
-	for _, s := range batch.Status {
-		if err := l.news(ctx, s); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func (l *line) receiveOne(ctx context.Context, in texts.In) error {
-	b := l.b
-	conv, err := b.portal(ctx, in.From, "")
-	if hcp.IsCode(err, "reach.denied") {
-		b.log.Printf("line %s: dropped a text: the owner's contact rules refuse it", l.ID)
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	text := in.Text
-	if len(in.Group) > 0 {
-		var who []string
-		for _, n := range in.Group {
-			who = append(who, numbers.Format(n))
-		}
-		text = strings.TrimSpace("[Group text, also to " + strings.Join(who, ", ") + ". An answer here goes only to the sender.]\n" + text)
-	}
-	msg := hcp.SendInput{Txn: "tel:" + l.ID + ":" + in.ID, Type: "msg.text",
-		Origin: &hcp.Origin{Net: Net, RemoteID: l.ID + ":" + in.ID, RemoteFrom: in.From, Line: l.ID}}
-	if !in.At.IsZero() {
-		msg.Sent = &in.At
-	}
-	for i, m := range in.Media {
-		data, mime, err := l.texts.Fetch(ctx, m, 25<<20)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			b.log.Printf("line %s: fetching an attachment: %v", l.ID, err)
-			var ae *texts.APIError
-			if !errors.As(err, &ae) && time.Since(in.At) < 10*time.Minute {
-				return err // the network, not the file: try again
-			}
-			text = strings.TrimSpace(text + "\n[A picture or file came with this text and couldn't be fetched.]")
-			continue
-		}
-		if strings.HasPrefix(mime, "application/smil") { // MMS layout, nothing to see
-			continue
-		}
-		f, err := b.hcp.Upload(ctx, data, mime)
-		if err != nil {
-			return err
-		}
-		msg.Files = append(msg.Files, hcp.FileRef{ID: f.ID, Mime: mime, Name: fmt.Sprintf("mms-%d%s", i+1, extOf(mime))})
-	}
-	if len(msg.Files) > 0 {
-		msg.Type = "msg.file"
-	}
-	if text != "" {
-		msg.Body = &hcp.Body{Text: text}
-	}
-	if msg.Body == nil && len(msg.Files) == 0 {
-		msg.Body = &hcp.Body{Text: "[An empty text]"}
-	}
-	err = b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(in.From), msg, nil)
-	if hcp.IsCode(err, "conflict.txn") {
-		err = nil
-	}
-	if err != nil {
-		return err
-	}
-	return b.st.Put("contact/"+in.From, l.ID)
-}
-
-func extOf(mime string) string {
-	return map[string]string{"image/jpeg": ".jpg", "image/png": ".png", "image/gif": ".gif", "image/webp": ".webp", "image/heic": ".heic", "video/mp4": ".mp4",
-		"video/3gpp": ".3gp", "audio/amr": ".amr", "audio/mpeg": ".mp3", "audio/mp4": ".m4a", "text/vcard": ".vcf", "text/x-vcard": ".vcf", "text/plain": ".txt", "application/pdf": ".pdf"}[mime]
-}
-
 // --- webhooks, for those who can expose one ---
 
 // published is an attachment the provider fetches from us.
@@ -510,9 +344,8 @@ type published struct {
 	expires time.Time
 }
 
-// publish offers a file at an unguessable address for an hour.
-func (b *Bridge) publish(data []byte, mime string) string {
-	id := randomID() + randomID()
+// publish offers a file at an unguessable address for another hour.
+func (b *Bridge) publish(id string, data []byte, mime string) string {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	for k, f := range b.files {

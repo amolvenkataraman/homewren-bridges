@@ -191,7 +191,12 @@ func (t *Twilio) Check(ctx context.Context, id string) (Status, error) {
 	return t.status(id, m.Status, code, m.ErrorMsg), nil
 }
 
-func (t *Twilio) Poll(ctx context.Context, since time.Time, seen func(string) bool) (Batch, error) {
+func (t *Twilio) Sources() []string { return []string{"messages"} }
+
+// Again: Twilio lists a message only once it can be read.
+func (t *Twilio) Again(context.Context, string) (In, bool, error) { return In{}, false, nil }
+
+func (t *Twilio) Poll(ctx context.Context, _ string, since time.Time, seen func(string) bool) (Batch, error) {
 	var b Batch
 	var bad error
 	err := t.list(ctx, url.Values{"To": {t.number}}, since, func(m twilioMessage) bool {
@@ -201,11 +206,8 @@ func (t *Twilio) Poll(ctx context.Context, since time.Time, seen func(string) bo
 		if at := m.at(); !at.IsZero() && at.Before(since) {
 			return true
 		}
-		from, err := numbers.ParseSender(m.From)
-		if err != nil {
-			return true
-		}
-		in := In{ID: m.SID, From: from, To: t.number, Text: m.Body, At: m.at()}
+		in := In{ID: m.SID, To: t.number, Text: m.Body, At: m.at()}
+		in.From, in.Name = numbers.Sender(m.From)
 		if n, _ := strconv.Atoi(m.Media); n > 0 {
 			var r struct {
 				List []struct {
@@ -274,11 +276,11 @@ func (t *Twilio) Webhook(r *http.Request, body []byte) (Batch, error) {
 		return Batch{Status: []Status{t.status(sid, st, code, "")}}, nil
 	}
 	to, _ := numbers.Parse(form.Get("To"))
-	from, err := numbers.ParseSender(form.Get("From"))
-	if err != nil || to != t.number || sid == "" {
+	if to != t.number || sid == "" {
 		return Batch{}, nil
 	}
-	in := In{ID: sid, From: from, To: to, Text: form.Get("Body"), At: time.Now()}
+	from, name := numbers.Sender(form.Get("From"))
+	in := In{ID: sid, From: from, Name: name, To: to, Text: form.Get("Body"), At: time.Now()}
 	n, _ := strconv.Atoi(form.Get("NumMedia"))
 	for i := range min(n, 10) {
 		in.Media = append(in.Media, Media{form.Get(fmt.Sprintf("MediaUrl%d", i)), form.Get(fmt.Sprintf("MediaContentType%d", i))})

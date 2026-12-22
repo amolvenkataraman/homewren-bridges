@@ -9,6 +9,7 @@ import (
 	"errors"
 	"regexp"
 	"strings"
+	"unicode"
 )
 
 // ErrNumber is what someone typed that isn't a phone number.
@@ -21,6 +22,7 @@ var (
 	e164RE  = regexp.MustCompile(`^\+[1-9][0-9]{6,14}$`)
 	shortRE = regexp.MustCompile(`^[1-9][0-9]{4,5}$`)
 	nanpRE  = regexp.MustCompile(`^[2-9][0-9]{2}[2-9][0-9]{6}$`)
+	n11RE   = regexp.MustCompile(`^[2-9]11`) // service codes, never area codes
 )
 
 // emergency numbers around the world, and the crisis and police lines that
@@ -53,6 +55,8 @@ func IsEmergency(s string) bool {
 	return emergency[d] || len(d) == 4 && (d[0] == '1' || d[0] == '9') && (d[1:] == "911" || d[1:] == "933" || d[1:] == "988")
 }
 
+func nanp(d string) bool { return nanpRE.MatchString(d) && !n11RE.MatchString(d) }
+
 // Parse reads a number as typed into E.164. Without a country code it is a
 // Canadian or US number.
 func Parse(s string) (string, error) {
@@ -62,7 +66,7 @@ func Parse(s string) (string, error) {
 	d := Digits(s)
 	switch {
 	case strings.HasPrefix(d, "+1"):
-		if !nanpRE.MatchString(d[2:]) {
+		if !nanp(d[2:]) {
 			return "", ErrNumber
 		}
 		return d, nil
@@ -73,9 +77,9 @@ func Parse(s string) (string, error) {
 		return d, nil
 	case strings.HasPrefix(d, "011") && e164RE.MatchString("+"+d[3:]):
 		return Parse("+" + d[3:])
-	case len(d) == 11 && d[0] == '1' && nanpRE.MatchString(d[1:]):
+	case len(d) == 11 && d[0] == '1' && nanp(d[1:]):
 		return "+" + d, nil
-	case len(d) == 10 && nanpRE.MatchString(d):
+	case len(d) == 10 && nanp(d):
 		return "+1" + d, nil
 	}
 	return "", ErrNumber
@@ -89,6 +93,43 @@ func ParseSender(s string) (string, error) {
 	}
 	return Parse(s)
 }
+
+var codeRE = regexp.MustCompile(`^[0-9]{3,8}$`)
+
+// Sender names the other end of a text we received, whatever it is: a
+// number, a short code, or an odd sender such as 7726, MYBANK or an e-mail
+// gateway's address, which is where banks' codes come from. An odd sender
+// is an id that Answerable says no to, and name is what to show for it.
+func Sender(s string) (id, name string) {
+	if n, err := ParseSender(s); err == nil {
+		return n, ""
+	}
+	if d := Digits(s); codeRE.MatchString(d) {
+		return d, d
+	}
+	name = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) || r == unicode.ReplacementChar {
+			return -1
+		}
+		return r
+	}, strings.TrimSpace(s))
+	if r := []rune(name); len(r) > 80 {
+		name = string(r[:80])
+	}
+	if name == "" {
+		return "from-unknown", "Unknown sender"
+	}
+	id = strings.Map(func(r rune) rune {
+		if unicode.IsSpace(r) || strings.ContainsRune("@/*", r) {
+			return '-'
+		}
+		return r
+	}, strings.ToLower(name))
+	return "from-" + id, name
+}
+
+// Answerable reports whether an id from Sender can be texted.
+func Answerable(id string) bool { return e164RE.MatchString(id) || shortRE.MatchString(id) }
 
 // Short reports a short code: texts only, no calls.
 func Short(n string) bool { return shortRE.MatchString(n) }
@@ -114,9 +155,26 @@ type Kind int
 
 const (
 	Ordinary      Kind = iota // Canada, the US and toll-free
-	Premium                   // 900 and 976 numbers
+	Premium                   // 900 and 976, carrier-billed codes, satellites, and paid ranges we know of
 	International             // everywhere else, the Caribbean +1 countries included
 )
+
+// special area codes belong to no place: personal and machine numbers
+// (5XX), Canada's 600s and 622 on, carriers' own 700, the US government's 710.
+// What a call to one costs is up to whoever owns it.
+var special = map[string]bool{"500": true, "521": true, "522": true, "523": true, "524": true, "525": true, "526": true, "527": true,
+	"528": true, "529": true, "533": true, "544": true, "566": true, "577": true, "588": true, "600": true, "622": true, "633": true,
+	"644": true, "655": true, "677": true, "688": true, "700": true, "710": true, "900": true}
+
+// paid are ranges that cost far more than their country: satellites and
+// numbers of no country first, then countries' paid services. There is no
+// full list anywhere; the provider's own limits are the last guard.
+var paid = []string{
+	"+870", "+878", "+881", "+882", "+883", "+888", "+979", "+808",
+	"+3089", "+3190", "+3278", "+3290", "+3389", "+34803", "+34806", "+34807", "+34905", "+35315", "+39892", "+39899",
+	"+41900", "+41901", "+41906", "+43900", "+43901", "+43930", "+43931", "+4470", "+4484", "+4487", "+449", "+4690", "+4694", "+4699", "+47820", "+47829",
+	"+48300", "+48700", "+48701", "+48703", "+48708", "+48709", "+49137", "+49180", "+49900", "+61190", "+64900", "+81990", "+86168",
+}
 
 // caribbean area codes look like ordinary US numbers and cost like
 // international ones: the classic call-back scam. The US territories
@@ -130,8 +188,13 @@ func Classify(n string) Kind {
 	d := National(n)
 	switch {
 	case d == "":
+		for _, p := range paid {
+			if strings.HasPrefix(n, p) {
+				return Premium
+			}
+		}
 		return International
-	case d[:3] == "900" || d[3:6] == "976":
+	case special[d[:3]] || d[3:6] == "976":
 		return Premium
 	case caribbean[d[:3]]:
 		return International

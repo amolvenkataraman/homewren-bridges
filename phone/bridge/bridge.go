@@ -354,13 +354,17 @@ func numberOf(addr string) string { return strings.TrimPrefix(addr, Net+"/") }
 // person makes sure a number is a bridged user. Their profile holds only
 // the number: it is shared by everyone in the household (§10.11).
 func (b *Bridge) person(ctx context.Context, number string) error {
-	key := "user/" + number
-	if b.st.Get(key, new(bool)) {
-		return nil
-	}
 	name := numbers.Format(number)
 	if number == hiddenNumber {
 		name = "Hidden number"
+	}
+	return b.personAs(ctx, number, name)
+}
+
+func (b *Bridge) personAs(ctx context.Context, number, name string) error {
+	key := "user/" + number
+	if b.st.Get(key, new(bool)) {
+		return nil
 	}
 	if err := b.hcp.Do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addrOf(number)), "", map[string]any{"display_name": name, "remote": name, "remote_id": number}, nil); err != nil {
 		return err
@@ -429,6 +433,7 @@ func (b *Bridge) onOpen(ctx context.Context, o hcp.Open) {
 
 const help = `Phone bridge commands:
 status: are the lines working?
+refused: texts that weren't brought over
 use <line> for <number>: answer someone's texts from this line
 greeting <line>: with a WAV file attached (16-bit, mono, 8000 Hz), the voicemail greeting. Say in it that a message is being recorded. Without a file: back to the one before`
 
@@ -447,6 +452,8 @@ func (b *Bridge) command(ctx context.Context, m *hcp.Message) error {
 	switch {
 	case len(a) == 1 && a[0] == "status":
 		reply = b.status()
+	case len(a) == 1 && a[0] == "refused":
+		reply = b.refusedList()
 	case len(a) >= 4 && a[0] == "use" && a[2] == "for":
 		n, err := numbers.ParseSender(strings.Join(a[3:], ""))
 		l := b.line(a[1])
@@ -505,7 +512,14 @@ func (b *Bridge) tell(ctx context.Context, txn, text string) error {
 		conv = c.ID
 		b.st.Put("home", conv)
 	}
-	return b.say(ctx, conv, txn, text)
+	err := b.say(ctx, conv, txn, text)
+	if hcp.IsCode(err, "conflict.txn") { // said already, in other words
+		return nil
+	}
+	if permanent(err) { // that chat is no good any more: next time in a new one
+		b.st.Delete("home")
+	}
+	return err
 }
 
 func (b *Bridge) status() string {

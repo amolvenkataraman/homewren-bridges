@@ -137,16 +137,42 @@ func (t *Telnyx) Send(ctx context.Context, o Out) (string, error) {
 	case st == 401 || st == 403 && e.code() == "" || st == 429 || e.code() == "40318":
 		return "", &APIError{st, e.code(), detail}
 	}
+	if o.Again && st == 422 { // the key was taken by the first try: that one may well have gone out
+		if id := t.sentBefore(ctx, o); id != "" {
+			return id, nil
+		}
+		return "", unsureForGood()
+	}
 	return "", &Refused{e.code(), telnyxWhy(e.code(), detail)}
 }
 
-// Find has nothing to look up: the idempotency key makes sending again
+// Find has little to look up: the idempotency key makes sending again
 // return the first try's message instead of a second text, for 24 hours.
-func (t *Telnyx) Find(_ context.Context, o Out) (string, bool, error) {
+func (t *Telnyx) Find(ctx context.Context, o Out) (string, bool, error) {
 	if t.now().Sub(o.At) > 23*time.Hour {
-		return "", false, &Refused{"", "It isn't certain whether this text went out, so it wasn't sent again."}
+		if id := t.sentBefore(ctx, o); id != "" {
+			return id, true, nil
+		}
+		return "", false, unsureForGood()
 	}
 	return "", false, nil
+}
+
+// sentBefore looks through the message records for an earlier try of o.
+func (t *Telnyx) sentBefore(ctx context.Context, o Out) (id string) {
+	t.records(ctx, o.At.Add(-time.Minute), func(d telnyxRecord) error {
+		if n, err := numbers.ParseSender(d.To); id != "" || d.Direction != "outbound" || err != nil || n != o.To {
+			return nil
+		}
+		var m struct {
+			Data telnyxMessage `json:"data"`
+		}
+		if t.a.get(ctx, "/messages/"+url.PathEscape(d.UUID), &m) == nil && m.Data.Text == o.Text && len(m.Data.Media) == len(o.Files) {
+			id = d.UUID
+		}
+		return nil
+	})
+	return id
 }
 
 type telnyxPhone struct {
@@ -180,19 +206,18 @@ type telnyxMessage struct {
 	} `json:"errors"`
 }
 
+// in reads a received message; false when it is another line's.
 func (t *Telnyx) in(m telnyxMessage) (In, bool) {
-	from, err := numbers.ParseSender(m.From.Number)
-	if m.ID == "" || err != nil {
+	if m.ID == "" {
 		return In{}, false
 	}
-	in := In{ID: m.ID, From: from, Text: m.Text, At: m.ReceivedAt}
+	in := In{ID: m.ID, Text: m.Text, At: m.ReceivedAt}
+	in.From, in.Name = numbers.Sender(m.From.Number)
 	for _, p := range append(m.To, m.CC...) {
-		n, err := numbers.ParseSender(p.Number)
-		switch {
-		case err != nil:
-		case n == t.number:
+		n, _ := numbers.Sender(p.Number)
+		if n == t.number {
 			in.To = n
-		default:
+		} else if p.Number != "" {
 			in.Group = append(in.Group, n)
 		}
 	}
@@ -249,35 +274,45 @@ func (t *Telnyx) Check(ctx context.Context, id string) (Status, error) {
 	return s, nil
 }
 
-func (t *Telnyx) Poll(ctx context.Context, since time.Time, seen func(string) bool) (Batch, error) {
-	var b Batch
-	got := map[string]bool{}
-	err1 := t.pollRecords(ctx, since, seen, got, &b)
-	err2 := t.pollDeliveries(ctx, since, seen, got, &b)
-	if err1 != nil && err2 != nil {
-		return b, fmt.Errorf("reading received texts: %w", err1)
+// The two logs, each with its own cursor.
+const (
+	telnyxRecords    = "records"
+	telnyxDeliveries = "deliveries"
+)
+
+func (t *Telnyx) Sources() []string { return []string{telnyxRecords, telnyxDeliveries} }
+
+func (t *Telnyx) Poll(ctx context.Context, source string, since time.Time, seen func(string) bool) (Batch, error) {
+	if source == telnyxDeliveries {
+		return t.pollDeliveries(ctx, since, seen)
 	}
-	return b, nil
+	return t.pollRecords(ctx, since, seen)
 }
 
-func (t *Telnyx) pollRecords(ctx context.Context, since time.Time, seen func(string) bool, got map[string]bool, b *Batch) error {
-	ranges := []string{"today"}
-	if d := t.now().Sub(since); d > 7*24*time.Hour {
-		ranges = []string{"last_30_days"}
-	} else if d > 24*time.Hour {
+type telnyxRecord struct {
+	UUID      string    `json:"uuid"`
+	Direction string    `json:"direction"`
+	From      string    `json:"cli"`
+	To        string    `json:"cld"`
+	At        time.Time `json:"created_at"`
+}
+
+// records reads the messaging detail records since a time.
+func (t *Telnyx) records(ctx context.Context, since time.Time, f func(telnyxRecord) error) error {
+	// Whose midnight "today" goes by isn't documented: ask for yesterday too.
+	ranges := []string{"today", "yesterday"}
+	if d := t.now().Sub(since); d > 6*24*time.Hour {
+		ranges = []string{"last_30_days", "today"}
+	} else if d > 23*time.Hour {
 		ranges = []string{"last_7_days", "today"}
-	} else if since.UTC().Day() != t.now().UTC().Day() {
-		ranges = []string{"today", "yesterday"}
 	}
 	for _, rg := range ranges {
-		for page := 1; page <= 200; page++ {
+		for page := 1; ; page++ {
+			if page > 200 {
+				return errors.New("Telnyx lists more message records than can be read")
+			}
 			var r struct {
-				Data []struct {
-					UUID      string    `json:"uuid"`
-					Direction string    `json:"direction"`
-					To        string    `json:"cld"`
-					At        time.Time `json:"created_at"`
-				} `json:"data"`
+				Data []telnyxRecord `json:"data"`
 				Meta struct {
 					Pages int `json:"total_pages"`
 				} `json:"meta"`
@@ -287,25 +322,11 @@ func (t *Telnyx) pollRecords(ctx context.Context, since time.Time, seen func(str
 				return err
 			}
 			for _, d := range r.Data {
-				if d.Direction != "inbound" || d.UUID == "" || got[d.UUID] || seen(d.UUID) || !d.At.IsZero() && d.At.Before(since) {
+				if d.UUID == "" || !d.At.IsZero() && d.At.Before(since) {
 					continue
 				}
-				if n, err := numbers.Parse(d.To); err == nil && n != t.number {
-					continue // another line's
-				}
-				var m struct {
-					Data telnyxMessage `json:"data"`
-				}
-				if err := t.a.get(ctx, "/messages/"+url.PathEscape(d.UUID), &m); err != nil {
-					var ae *APIError
-					if errors.As(err, &ae) && ae.Status == 404 {
-						continue // older than ten days, or not ready yet: the next poll asks again
-					}
+				if err := f(d); err != nil {
 					return err
-				}
-				if in, ok := t.in(m.Data); ok {
-					got[in.ID], got[d.UUID] = true, true
-					b.In = append(b.In, in)
 				}
 			}
 			if page >= r.Meta.Pages || len(r.Data) == 0 {
@@ -316,8 +337,65 @@ func (t *Telnyx) pollRecords(ctx context.Context, since time.Time, seen func(str
 	return nil
 }
 
-func (t *Telnyx) pollDeliveries(ctx context.Context, since time.Time, seen func(string) bool, got map[string]bool, b *Batch) error {
-	for page := 1; page <= 100; page++ {
+func (t *Telnyx) pollRecords(ctx context.Context, since time.Time, seen func(string) bool) (Batch, error) {
+	var b Batch
+	got := map[string]bool{}
+	err := t.records(ctx, since, func(d telnyxRecord) error {
+		if d.Direction != "inbound" || got[d.UUID] || seen(d.UUID) {
+			return nil
+		}
+		if n, err := numbers.Parse(d.To); err == nil && n != t.number {
+			return nil // another line's
+		}
+		got[d.UUID] = true
+		in, ready, err := t.Again(ctx, d.UUID)
+		var ae *APIError
+		switch {
+		case err == nil && ready:
+			if in.ID != "" {
+				b.In = append(b.In, in)
+			}
+		case err == nil, errors.As(err, &ae) && ae.Status < 500 && ae.Status != 401 && ae.Status != 429:
+			b.Later = append(b.Later, Later{d.UUID, d.From, d.At}) // this one, not Telnyx: the rest goes on
+		default:
+			return err
+		}
+		return nil
+	})
+	if err != nil {
+		return b, fmt.Errorf("reading Telnyx's message records: %w", err)
+	}
+	return b, nil
+}
+
+// Again fetches one received message. Its record can be there before it.
+func (t *Telnyx) Again(ctx context.Context, id string) (In, bool, error) {
+	var m struct {
+		Data telnyxMessage `json:"data"`
+	}
+	err := t.a.get(ctx, "/messages/"+url.PathEscape(id), &m)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == 404 {
+		return In{}, false, nil
+	}
+	if err != nil {
+		return In{}, false, err
+	}
+	in, ok := t.in(m.Data)
+	if !ok {
+		return In{}, true, nil // another line's after all
+	}
+	in.ID = id
+	return in, true, nil
+}
+
+func (t *Telnyx) pollDeliveries(ctx context.Context, since time.Time, seen func(string) bool) (Batch, error) {
+	var b Batch
+	got := map[string]bool{}
+	for page := 1; ; page++ {
+		if page > 100 {
+			return b, errors.New("Telnyx's webhook log is longer than can be read")
+		}
 		var r struct {
 			Data []struct {
 				Webhook telnyxEvent `json:"webhook"`
@@ -328,7 +406,7 @@ func (t *Telnyx) pollDeliveries(ctx context.Context, since time.Time, seen func(
 		}
 		q := url.Values{"filter[event_type]": {"message.received"}, "filter[started_at][gte]": {since.UTC().Format(time.RFC3339)}, "page[size]": {"250"}, "page[number]": {fmt.Sprint(page)}}
 		if err := t.a.get(ctx, "/webhook_deliveries?"+q.Encode(), &r); err != nil {
-			return err
+			return b, fmt.Errorf("reading Telnyx's webhook log: %w", err)
 		}
 		for _, d := range r.Data {
 			id := d.Webhook.Payload.ID
@@ -336,13 +414,13 @@ func (t *Telnyx) pollDeliveries(ctx context.Context, since time.Time, seen func(
 				continue
 			}
 			got[id] = true
-			t.event(d.Webhook, b)
+			t.event(d.Webhook, &b)
 		}
 		if page >= r.Meta.Pages || len(r.Data) == 0 {
 			break
 		}
 	}
-	return nil
+	return b, nil
 }
 
 func (t *Telnyx) Webhook(r *http.Request, body []byte) (Batch, error) {

@@ -63,8 +63,8 @@ type LineConfig struct {
 	MaxMinutesPerDay   int      `json:"max_minutes_per_day"` // out; 300
 	MaxTextsPerDay     int      `json:"max_texts_per_day"`   // 200
 	MaxCallMinutes     int      `json:"max_call_minutes"`    // one call; 240
-	AllowPremium       bool     `json:"allow_premium"`       // 900 numbers
-	AllowInternational bool     `json:"allow_international"` // everywhere
+	AllowPremium       bool     `json:"allow_premium"`       // 900 numbers, satellites, paid ranges abroad
+	AllowInternational bool     `json:"allow_international"` // everywhere but the paid ones
 	AllowPrefixes      []string `json:"allow_prefixes"`      // some countries: ["+44", "+1876"]
 	Cost               *Cost    `json:"cost"`                // default: about what the provider charges
 	Voicemail          VMConfig `json:"voicemail"`
@@ -407,17 +407,20 @@ func (l *LineConfig) allowed(number string, text bool) error {
 		}
 		return errors.New("Short numbers like this one only take texts.")
 	}
+	if text && !numbers.Answerable(number) {
+		return errors.New("This sender can't be answered by text.")
+	}
 	k := numbers.Classify(number)
 	if k == numbers.Ordinary || k == numbers.International && l.AllowInternational || k == numbers.Premium && l.AllowPremium {
 		return nil
 	}
-	if k == numbers.Premium {
-		return errors.New("This is a paid number (900 or 976), and this line isn't set to reach those.")
-	}
-	for _, p := range l.AllowPrefixes {
-		if p != "" && strings.HasPrefix(number, p) {
+	for _, p := range l.AllowPrefixes { // "+44" opens Britain, not its paid numbers: those only by name
+		if len(p) > 1 && strings.HasPrefix(number, p) && (k != numbers.Premium || numbers.Classify(p) == numbers.Premium) {
 			return nil
 		}
+	}
+	if k == numbers.Premium {
+		return errors.New("Calls and texts to numbers like this one can cost a lot (paid services, satellite phones, numbers of no country), and this line isn't set to reach those.")
 	}
 	return errors.New("This line isn't set to reach other countries. (Some +1 numbers are in the Caribbean and cost much more.)")
 }

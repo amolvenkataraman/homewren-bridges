@@ -12,6 +12,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"time"
+	_ "time/tzdata" // its times are New York's, also where the system has no time zones
 
 	"hcp-bridges/phone/numbers"
 )
@@ -148,8 +149,17 @@ type voipmsMessage struct {
 	Media   []string `json:"media"`
 }
 
+// at reads a time of theirs. An hour that happens twice, when summer time
+// ends, is taken to be the later one.
 func (v *VoIPms) at(s string) time.Time {
-	t, _ := time.ParseInLocation("2006-01-02 15:04:05", s, v.zone)
+	const form = "2006-01-02 15:04:05"
+	t, err := time.ParseInLocation(form, s, v.zone)
+	if err != nil {
+		return time.Time{}
+	}
+	if later := t.Add(time.Hour); later.Format(form) == s {
+		return later
+	}
 	return t
 }
 
@@ -195,32 +205,36 @@ func (v *VoIPms) Check(_ context.Context, id string) (Status, error) {
 	return Status{ID: id, State: Sent}, nil
 }
 
-func (v *VoIPms) Poll(ctx context.Context, since time.Time, seen func(string) bool) (Batch, error) {
+func (v *VoIPms) Sources() []string { return []string{"sms", "mms"} }
+
+// Again: VoIP.ms lists a message only once it can be read.
+func (v *VoIPms) Again(context.Context, string) (In, bool, error) { return In{}, false, nil }
+
+// Poll lists whole days, and leaves nothing out by its time: that time has
+// no zone, so only the ids say what is new.
+func (v *VoIPms) Poll(ctx context.Context, kind string, since time.Time, seen func(string) bool) (Batch, error) {
 	var b Batch
-	for _, kind := range []string{"sms", "mms"} {
-		ms, err := v.list(ctx, kind, since, "1", "")
-		if err != nil {
-			return Batch{}, err
+	ms, err := v.list(ctx, kind, since, "1", "")
+	if err != nil {
+		return b, err
+	}
+	for _, m := range ms {
+		id := kind + ":" + string(m.ID)
+		if m.Type != "1" || seen(id) {
+			continue
 		}
-		for _, m := range ms {
-			id := kind + ":" + string(m.ID)
-			from, err := numbers.ParseSender(string(m.Contact))
-			at := v.at(m.Date)
-			if err != nil || m.Type != "1" || seen(id) || !at.IsZero() && at.Before(since) {
-				continue
-			}
-			in := In{ID: id, From: from, To: v.number, Text: m.Message, At: at}
-			urls := m.Media
-			if len(urls) == 0 {
-				urls = []string{m.Media1, m.Media2, m.Media3}
-			}
-			for _, u := range urls {
-				if u != "" {
-					in.Media = append(in.Media, Media{URL: u})
-				}
-			}
-			b.In = append(b.In, in)
+		in := In{ID: id, To: v.number, Text: m.Message, At: v.at(m.Date)}
+		in.From, in.Name = numbers.Sender(string(m.Contact))
+		urls := m.Media
+		if len(urls) == 0 {
+			urls = []string{m.Media1, m.Media2, m.Media3}
 		}
+		for _, u := range urls {
+			if u != "" {
+				in.Media = append(in.Media, Media{URL: u})
+			}
+		}
+		b.In = append(b.In, in)
 	}
 	return b, nil
 }

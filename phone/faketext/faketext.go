@@ -45,6 +45,7 @@ type Message struct {
 	Status   string
 	Code     int
 	Key      string
+	Ready    time.Time // Telnyx: before this, asking for the message is a 404
 }
 
 // Media is an attachment.
@@ -68,6 +69,7 @@ type Server struct {
 	Drop     int            // take this many sends, then hang up without an answer
 	Refuse   map[string]int // error code by recipient
 	NoList   bool           // Telnyx: detail records are missing
+	NoLog    bool           // Telnyx: the webhook log stays empty
 }
 
 // New starts a fake.
@@ -243,6 +245,18 @@ func (s *Server) telnyx(w http.ResponseWriter, r *http.Request) {
 		key := r.Header.Get("Idempotency-Key")
 		for _, m := range s.Messages {
 			if key != "" && m.Key == key {
+				if s.Drop > 0 { // Go's HTTP client tries once more by itself
+					s.Drop--
+					panic(http.ErrAbortHandler)
+				}
+				same := m.Text == in.Text && len(m.Media) == len(in.MediaURLs)
+				for i := range m.Media {
+					same = same && m.Media[i].URL == in.MediaURLs[i]
+				}
+				if !same { // the key belongs to another request
+					fail(422, "10027", "Idempotency key reused with different parameters")
+					return
+				}
 				write(w, 200, obj{"data": s.telnyxMessage(m)})
 				return
 			}
@@ -259,7 +273,7 @@ func (s *Server) telnyx(w http.ResponseWriter, r *http.Request) {
 			write(w, 200, obj{"data": s.telnyxMessage(m)})
 		}
 	case strings.HasPrefix(r.URL.Path, "/messages/"):
-		if m := s.find(strings.TrimPrefix(r.URL.Path, "/messages/")); m != nil {
+		if m := s.find(strings.TrimPrefix(r.URL.Path, "/messages/")); m != nil && time.Now().After(m.Ready) {
 			write(w, 200, obj{"data": s.telnyxMessage(m)})
 			return
 		}
@@ -284,7 +298,7 @@ func (s *Server) telnyx(w http.ResponseWriter, r *http.Request) {
 		since, _ := time.Parse(time.RFC3339, q.Get("filter[started_at][gte]"))
 		out := []obj{}
 		for _, m := range s.newest() {
-			if m.In && !m.At.Before(since) {
+			if m.In && !s.NoLog && !m.At.Before(since) {
 				out = append(out, obj{"id": "d-" + m.ID, "status": "failed", "webhook": s.telnyxEvent(m)})
 			}
 		}

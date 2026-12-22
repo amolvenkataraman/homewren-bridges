@@ -25,7 +25,8 @@ import (
 // In is a received text.
 type In struct {
 	ID    string   // the provider's, unique per provider
-	From  string   // E.164 or a short code
+	From  string   // E.164, a short code, or an odd sender (numbers.Sender)
+	Name  string   // an odd sender as the provider wrote it
 	To    string   // the line's number
 	Group []string // the other numbers of a group MMS
 	Text  string
@@ -43,6 +44,7 @@ type Out struct {
 	Text     string
 	Files    []File
 	At       time.Time // the first try
+	Again    bool      // an earlier try may have gone out
 }
 
 // File is an attachment to send: its bytes, and a public address when the
@@ -72,8 +74,16 @@ type Status struct {
 // Batch is what a webhook or a poll brought.
 type Batch struct {
 	In     []In
+	Later  []Later // listed, but not to be had yet: ask Again
 	Status []Status
 	Poll   bool // only a hint that there is something to poll for
+}
+
+// Later is a received text the provider lists but doesn't hand out yet.
+type Later struct {
+	ID   string
+	From string // as the provider wrote it
+	At   time.Time
 }
 
 // Provider is one phone company's texting.
@@ -87,8 +97,15 @@ type Provider interface {
 	Find(ctx context.Context, o Out) (id string, found bool, err error)
 	// Check asks how a sent text is doing.
 	Check(ctx context.Context, id string) (Status, error)
-	// Poll lists texts received since a time. seen skips ids already had.
-	Poll(ctx context.Context, since time.Time, seen func(id string) bool) (Batch, error)
+	// Sources are the provider's separate lists of received texts, the one
+	// that counts first. Each is read on its own, so one that is away
+	// can't hide what the others brought, or lose what only it has.
+	Sources() []string
+	// Poll lists the texts in a source received since a time, and may list
+	// older ones. seen skips ids already had.
+	Poll(ctx context.Context, source string, since time.Time, seen func(id string) bool) (Batch, error)
+	// Again asks for a text a poll listed in Later; false: not yet.
+	Again(ctx context.Context, id string) (In, bool, error)
 	// Webhook reads and verifies a request from the provider. ErrSignature:
 	// it isn't theirs.
 	Webhook(r *http.Request, body []byte) (Batch, error)
@@ -103,6 +120,12 @@ var ErrSignature = errors.New("bad webhook signature")
 
 // Refused is a text the provider won't send.
 type Refused struct{ Code, Why string }
+
+// MayHaveGone is the Code of a refusal to try again: an earlier try may
+// have gone out, and nobody can tell.
+const MayHaveGone = "may_have_gone"
+
+func unsureForGood() error { return &Refused{MayHaveGone, whyUnsure} }
 
 func (e *Refused) Error() string { return e.Why }
 
@@ -132,6 +155,7 @@ const (
 	whyTooBig     = "The picture or file is too big for a text."
 	whyMoney      = "The phone company account is out of money or over its spending limit."
 	whyNotAllowed = "This line isn't allowed to text that country."
+	whyUnsure     = "The phone company didn't say whether this text went out, so it wasn't sent again. Ask before you send it again."
 )
 
 var defaultHTTP = &http.Client{Timeout: 30 * time.Second,
