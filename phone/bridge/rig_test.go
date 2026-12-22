@@ -111,8 +111,35 @@ func (r *rig) member(name string) *person {
 	return r.s.login(name, name+"-password")
 }
 
-// start runs the bridge; stop ends it, as a restart would.
+// start runs the bridge and waits until it works; stop ends it, as a
+// restart would.
 func (r *rig) start() {
+	r.t.Helper()
+	failed := r.run()
+	r.t.Cleanup(func() {
+		select {
+		case err := <-failed:
+			r.t.Errorf("the bridge stopped: %v", err)
+		default:
+		}
+	})
+	if !r.cfg.Lines[0].SIP.Off && r.sip != nil && r.cfg.Lines[0].Provider != "twilio-trunk" {
+		waitFor(r.t, "registration", r.sip.Registered)
+	}
+	r.connected()
+}
+
+func (r *rig) connected() {
+	r.t.Helper()
+	waitFor(r.t, "the bridge to be connected", func() bool {
+		var bs []struct{ Connected bool }
+		r.alice.must("GET", "/me/bridges", nil, &bs)
+		return len(bs) == 1 && bs[0].Connected
+	})
+}
+
+// run only starts it. The channel has the error if it gives up by itself.
+func (r *rig) run() <-chan error {
 	r.t.Helper()
 	cfg := r.cfg
 	cfg.Lines = slices.Clone(cfg.Lines)
@@ -121,22 +148,15 @@ func (r *rig) start() {
 		r.t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan struct{})
+	done, failed := make(chan struct{}), make(chan error, 1)
 	go func() {
 		defer close(done)
 		if err := b.Run(ctx); err != nil && ctx.Err() == nil {
-			r.t.Errorf("the bridge stopped: %v", err)
+			failed <- err
 		}
 	}()
 	r.stop = sync.OnceFunc(func() { cancel(); <-done })
-	if !cfg.Lines[0].SIP.Off && r.sip != nil && cfg.Lines[0].Provider != "twilio-trunk" {
-		waitFor(r.t, "registration", r.sip.Registered)
-	}
-	waitFor(r.t, "the bridge to be connected", func() bool {
-		var bs []struct{ Connected bool }
-		r.alice.must("GET", "/me/bridges", nil, &bs)
-		return len(bs) == 1 && bs[0].Connected
-	})
+	return failed
 }
 
 func (r *rig) allow(p *person) {

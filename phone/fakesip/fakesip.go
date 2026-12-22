@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
@@ -54,10 +55,11 @@ type Provider struct {
 	Transport      string // tls or udp
 	MinExpires     int    // refuse shorter registrations with 423
 	Roots          *x509.CertPool
-	Session        int  // session timers of this many seconds; 0: the provider has none
-	MinSE          int  // refuse shorter ones with 422
-	NoUpdate       bool // refresh by re-INVITE only
-	NAT            *NAT // nil: no router in between
+	PEM            []byte // the same, for another process
+	Session        int    // session timers of this many seconds; 0: the provider has none
+	MinSE          int    // refuse shorter ones with 422
+	NoUpdate       bool   // refresh by re-INVITE only
+	NAT            *NAT   // nil: no router in between
 
 	ua   *sipgo.UserAgent
 	srv  *sipgo.Server
@@ -116,7 +118,7 @@ func New(transport string, nat *NAT) (*Provider, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.Roots = roots
+		p.Roots, p.PEM = roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 		ln, err := net.Listen("tcp4", Host+":0")
 		if err != nil {
 			return nil, err

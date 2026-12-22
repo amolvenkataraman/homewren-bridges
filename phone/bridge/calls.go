@@ -250,8 +250,12 @@ func (l *line) incoming(leg *sipline.Leg) {
 	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes) * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	conv, err := b.portal(ctx, number, "")
 	var c hcp.Call
+	var conv string
+	err := b.met(ctx)
+	if err == nil {
+		conv, err = b.portal(ctx, number, "")
+	}
 	if err == nil {
 		if number != hiddenNumber && l.texts != nil {
 			b.st.Put("contact/"+number, l.ID)
@@ -267,7 +271,7 @@ func (l *line) incoming(leg *sipline.Leg) {
 	}
 	if err != nil {
 		b.log.Printf("line %s: an incoming call can't ring: %v", l.ID, err)
-		if !hcp.Transient(err) && ctx.Err() == nil || l.Voicemail.Off {
+		if !away(err) && ctx.Err() == nil || l.Voicemail.Off {
 			leg.Reject(480)
 			return
 		}
@@ -298,7 +302,11 @@ func (l *line) incoming(leg *sipline.Leg) {
 // missed logs a call that can't be taken.
 func (l *line) missed(number string) {
 	l.b.report(func(ctx context.Context) {
-		conv, err := l.b.portal(ctx, number, "")
+		var conv string
+		err := l.b.met(ctx)
+		if err == nil {
+			conv, err = l.b.portal(ctx, number, "")
+		}
 		if err == nil {
 			err = l.b.hcp.MissedCall(ctx, conv, l.ID)
 		}
