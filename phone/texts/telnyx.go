@@ -158,17 +158,34 @@ func (t *Telnyx) Find(ctx context.Context, o Out) (string, bool, error) {
 	return "", false, nil
 }
 
-// sentBefore looks through the message records for an earlier try of o.
+// sentBefore looks through the message records for an earlier try of o: of
+// the messages that say the same, the one nearest to the first try, and none
+// from after the last one. The same words sent again later are another text.
 func (t *Telnyx) sentBefore(ctx context.Context, o Out) (id string) {
+	const slack = 2 * time.Minute // until it is listed, and between the clocks
+	last := o.Last
+	if last.Before(o.At) {
+		last = o.At
+	}
+	far := func(at time.Time) time.Duration {
+		if at.IsZero() {
+			return 1 << 62 // better than nothing
+		}
+		return at.Sub(o.At).Abs()
+	}
+	var best time.Duration
 	t.records(ctx, o.At.Add(-time.Minute), func(d telnyxRecord) error {
-		if n, err := numbers.ParseSender(d.To); id != "" || d.Direction != "outbound" || err != nil || n != o.To {
+		if n, err := numbers.ParseSender(d.To); d.Direction != "outbound" || err != nil || n != o.To {
+			return nil
+		}
+		if d.At.After(last.Add(slack)) || id != "" && far(d.At) >= best || o.known(d.UUID) {
 			return nil
 		}
 		var m struct {
 			Data telnyxMessage `json:"data"`
 		}
 		if t.a.get(ctx, "/messages/"+url.PathEscape(d.UUID), &m) == nil && m.Data.Text == o.Text && len(m.Data.Media) == len(o.Files) {
-			id = d.UUID
+			id, best = d.UUID, far(d.At)
 		}
 		return nil
 	})

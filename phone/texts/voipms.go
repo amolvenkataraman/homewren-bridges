@@ -193,7 +193,7 @@ func (v *VoIPms) Find(ctx context.Context, o Out) (string, bool, error) {
 	}
 	ms, err := v.list(ctx, kind, o.At, "0", numbers.National(o.To))
 	for _, m := range ms {
-		if m.Type == "0" && m.Message == o.Text && !v.at(m.Date).Before(o.At.Add(-2*time.Second)) {
+		if m.Type == "0" && m.Message == o.Text && !o.known(string(m.ID)) && !v.at(m.Date).Before(o.At.Add(-2*time.Second)) {
 			return kind + ":" + string(m.ID), true, nil
 		}
 	}

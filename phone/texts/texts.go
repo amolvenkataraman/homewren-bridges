@@ -43,9 +43,13 @@ type Out struct {
 	From, To string
 	Text     string
 	Files    []File
-	At       time.Time // the first try
-	Again    bool      // an earlier try may have gone out
+	At       time.Time            // the first try
+	Last     time.Time            // the last one, if there was another
+	Again    bool                 // an earlier try may have gone out
+	Known    func(id string) bool // this message is another text of ours
 }
+
+func (o Out) known(id string) bool { return o.Known != nil && o.Known(id) }
 
 // File is an attachment to send: its bytes, and a public address when the
 // provider fetches files itself (NeedsURL).

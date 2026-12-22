@@ -52,7 +52,12 @@ func (l *line) missed(number string) {
 // due: the first call is logged at once, and what follows it as one more
 // entry when the time is up.
 func (m missedCalls) due(now time.Time, every time.Duration) bool {
-	return m.New > 0 && now.Sub(m.Logged) >= every
+	return m.New > 0 && m.rested(now, every)
+}
+
+// rested: nothing was logged for a while, or the clock was ahead when it was.
+func (m missedCalls) rested(now time.Time, every time.Duration) bool {
+	return now.Sub(m.Logged) >= every || m.Logged.After(now)
 }
 
 func (b *Bridge) missedLoop(ctx context.Context) error {
@@ -71,7 +76,7 @@ func (b *Bridge) missedLoop(ctx context.Context) error {
 				b.st.Get(k, &m)
 				now := time.Now().UTC()
 				if !m.due(now, every) {
-					if m.New == 0 && now.Sub(m.Logged) >= every {
+					if m.New == 0 && m.rested(now, every) {
 						b.missMu.Lock()
 						if b.st.Get(k, &m); m.New == 0 {
 							b.st.Delete(k)

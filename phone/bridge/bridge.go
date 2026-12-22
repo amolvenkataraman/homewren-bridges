@@ -61,12 +61,13 @@ type Bridge struct {
 // line is one phone number at work.
 type line struct {
 	LineConfig
-	b     *Bridge
-	sip   *sipline.Line
-	texts texts.Provider
-	poll  chan struct{} // ask for texts now
-	out   chan struct{} // a text is waiting to be sent
-	recv  sync.Mutex    // one batch of received texts at a time
+	b      *Bridge
+	sip    *sipline.Line
+	texts  texts.Provider
+	poll   chan struct{} // ask for texts now
+	out    chan struct{} // a text is waiting to be sent
+	recv   sync.Mutex    // one batch of received texts at a time
+	budget sync.Mutex    // the use/ entries
 
 	mu    sync.Mutex
 	calls int

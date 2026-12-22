@@ -160,7 +160,7 @@ func (t *Twilio) list(ctx context.Context, q url.Values, since time.Time, f func
 
 func (t *Twilio) Find(ctx context.Context, o Out) (id string, found bool, err error) {
 	err = t.list(ctx, url.Values{"To": {o.To}, "From": {o.From}}, o.At.Add(-time.Hour), func(m twilioMessage) bool {
-		if strings.HasPrefix(m.Direction, "outbound") && m.Body == o.Text && m.Media == strconv.Itoa(len(o.Files)) && !m.at().Before(o.At.Add(-2*time.Second)) {
+		if strings.HasPrefix(m.Direction, "outbound") && m.Body == o.Text && !o.known(m.SID) && m.Media == strconv.Itoa(len(o.Files)) && !m.at().Before(o.At.Add(-2*time.Second)) {
 			id, found = m.SID, true
 		}
 		return !found

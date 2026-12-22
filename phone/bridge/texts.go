@@ -191,7 +191,8 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 		return l.finishOut(ctx, o, "failed", "There is nothing in it a text can carry.")
 	}
 	if !o.Tried.IsZero() { // it may have gone out before
-		out.At, out.Again = o.First, true
+		out.At, out.Last, out.Again = o.First, o.Tried, true
+		out.Known = func(id string) bool { return b.st.Get("id/"+l.ID+"/"+id, new(string)) }
 		for ; o.Looks < len(lookAfter); o.Looks++ {
 			if err := sleepCtx(ctx, time.Until(o.Tried.Add(b.short(lookAfter[o.Looks])))); err != nil {
 				return err
@@ -204,7 +205,7 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 			if err != nil {
 				return err
 			}
-			if found && !b.st.Get("id/"+l.ID+"/"+id, new(string)) {
+			if found {
 				return l.accepted(ctx, o, id)
 			}
 		}

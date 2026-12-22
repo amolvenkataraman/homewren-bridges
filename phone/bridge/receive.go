@@ -166,7 +166,7 @@ func (l *line) askAgain(ctx context.Context) error {
 			err = l.receive(ctx, texts.Batch{In: []texts.In{in}})
 		case age > 24*time.Hour:
 			from, _ := numbers.Sender(x.From)
-			err = l.refuse(ctx, texts.In{ID: x.ID, From: from, At: x.At}, l.texts.Name()+" lists it, but didn't hand it out for a day", false)
+			err = l.refuse(ctx, texts.In{ID: x.ID, From: from, At: x.At}, l.texts.Name()+" lists it, but didn't hand it out for a day", "not handed out")
 		default:
 			if age > 10*time.Minute {
 				x.Next = time.Now().Add(10 * time.Minute)
@@ -247,20 +247,18 @@ type refused struct {
 
 // refuse gives up on a received text, and says so: the owner is told, and
 // it is listed under "refused". If that can't be done the text isn't given
-// up. daily: at most one such note a day.
-func (l *line) refuse(ctx context.Context, in texts.In, why string, daily bool) error {
+// up. There is one note a day for each kind of refusal: refused texts come
+// in floods too.
+func (l *line) refuse(ctx context.Context, in texts.In, why, kind string) error {
 	now := time.Now().UTC()
 	at := in.At
 	if at.IsZero() {
 		at = now
 	}
 	l.b.log.Printf("line %s: a text wasn't brought over: %s", l.ID, why)
-	txn := "refused:" + l.ID + ":" + in.ID
-	text := fmt.Sprintf("A text from %s to %s (%s) wasn't brought over: %s. You can read it at %s.", numbers.Format(in.From), l.Label, at.Format("2 Jan 15:04 MST"), why, l.texts.Name())
-	if daily {
-		txn = "refused:" + l.ID + ":" + now.Format("2006-01-02")
-		text += " Others like it won't be mentioned again today: write \"refused\" here to list them."
-	}
+	txn := "refused:" + l.ID + ":" + now.Format("2006-01-02") + ":" + kind
+	text := fmt.Sprintf("A text from %s to %s (%s) wasn't brought over: %s. You can read it at %s. Others refused for the same reason won't be mentioned again today: write \"refused\" here to list them.",
+		numbers.Format(in.From), l.Label, at.Format("2 Jan 15:04 MST"), why, l.texts.Name())
 	if err := l.b.tell(ctx, txn, text); err != nil {
 		return err
 	}
@@ -313,11 +311,11 @@ func (l *line) receiveOne(ctx context.Context, in texts.In) error {
 	}
 	switch {
 	case hcp.IsCode(err, "reach.denied"):
-		return l.refuse(ctx, in, "you declined this sender, or your contact rules refuse them", true)
+		return l.refuse(ctx, in, "you declined this sender, or your contact rules refuse them", "reach.denied")
 	case permanent(err):
 		var e *hcp.Error
 		errors.As(err, &e)
-		return l.refuse(ctx, in, "the server refused it ("+e.Message+")", false)
+		return l.refuse(ctx, in, "the server refused it ("+e.Message+")", e.Code)
 	}
 	return err
 }
