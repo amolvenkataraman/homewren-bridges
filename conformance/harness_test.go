@@ -198,7 +198,7 @@ func startHCPD(t *testing.T) string {
 	p := port(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", p)
 	environ := append(os.Environ(), "DATABASE_URL="+u.String(), fmt.Sprintf("HCP_LISTEN=127.0.0.1:%d", p),
-		"HCP_DATA_DIR="+t.TempDir(), "HCP_PUBLIC_URL="+base,
+		"HCP_DATA_DIR="+t.TempDir(), "HCP_PUBLIC_URL="+base, "HCP_CALLS=off", "HCP_ALLOW_REGISTER=true",
 		"HCP_BRIDGE_BURST="+env("CONFORMANCE_BRIDGE_BURST", "40"), "HCP_BRIDGE_RATE="+env("CONFORMANCE_BRIDGE_RATE", "20"))
 	admin := exec.Command(hcpdBin, "-create-admin", "alice")
 	admin.Env, admin.Stdin = environ, strings.NewReader("alice-password\n")
