@@ -33,6 +33,7 @@ type outText struct {
 	Seq     int64     `json:"seq"`
 	At      time.Time `json:"at"`
 	Tried   time.Time `json:"tried,omitzero"`  // handed to the provider then, outcome unknown
+	First   time.Time `json:"first,omitzero"`  // the first such try: a provider remembers our key only for so long
 	Looks   int       `json:"looks,omitempty"` // how often we looked for it there
 	ID      string    `json:"id,omitempty"`    // the provider's, once accepted
 	Checked int       `json:"checked,omitempty"`
@@ -190,7 +191,7 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 		return l.finishOut(ctx, o, "failed", "There is nothing in it a text can carry.")
 	}
 	if !o.Tried.IsZero() { // it may have gone out before
-		out.At, out.Again = o.Tried, true
+		out.At, out.Again = o.First, true
 		for ; o.Looks < len(lookAfter); o.Looks++ {
 			if err := sleepCtx(ctx, time.Until(o.Tried.Add(b.short(lookAfter[o.Looks])))); err != nil {
 				return err
@@ -216,6 +217,9 @@ func (l *line) sendOne(ctx context.Context, o *outText) error {
 		}
 	}
 	o.Tried, o.Looks = time.Now().UTC(), 0
+	if !out.Again {
+		o.First = o.Tried
+	}
 	if err := b.st.Put(key, o); err != nil {
 		return err
 	}

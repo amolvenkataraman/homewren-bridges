@@ -42,7 +42,13 @@ func TestTelnyx422AfterATry(t *testing.T) {
 	if id, err := p.Send(t.Context(), out); id != "m1" || err != nil {
 		t.Errorf("listed: %q, %v", id, err)
 	}
-	listed, out.Again = false, false
+	listed = false
+	old := out
+	old.At = time.Now().Add(-24 * time.Hour) // the key is forgotten: sending again would be a second text
+	if _, _, err := p.Find(t.Context(), old); !errors.As(err, &no) || no.Code != MayHaveGone {
+		t.Errorf("a day later: %v", err)
+	}
+	out.Again = false
 	if _, err := p.Send(t.Context(), out); !errors.As(err, &no) || no.Code == MayHaveGone {
 		t.Errorf("a first try: %v", err)
 	}
