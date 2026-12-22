@@ -109,6 +109,7 @@ func startHCPD(t *testing.T) *server {
 	env := append(os.Environ(),
 		"DATABASE_URL="+u.String(),
 		fmt.Sprintf("HCP_LISTEN=127.0.0.1:%d", port),
+		"HCP_ALLOW_REGISTER=true",
 		"HCP_DATA_DIR="+t.TempDir(),
 		"HCP_PUBLIC_URL="+base,
 	)

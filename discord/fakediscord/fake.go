@@ -45,7 +45,9 @@ type Fake struct {
 	// NoMessageContent makes identify fail like a bot whose privileged
 	// Message Content intent is switched off.
 	NoMessageContent bool
-	NoWebhooks       bool
+	// NoPresence does the same for the privileged Presence Intent.
+	NoPresence bool
+	NoWebhooks bool
 	// OnCreate, if set, is called with each message the bot or a webhook
 	// posts, as it is stored (load tests time deliveries with it).
 	OnCreate func(discordapi.Message)
@@ -73,12 +75,13 @@ type Fake struct {
 	posts      []Post
 	intents    int
 	users      map[string]discordapi.User
-	members    map[string]bool               // user id → in the guild
-	closed     map[string]bool               // user id → refuses the bot's DMs
-	dms        map[string]discordapi.Channel // user id → the bot's DM channel with them
-	nonces     map[string]nonceUse           // author id + "/" + nonce → the message it made
-	noResume   bool                          // refuse resumes: a new session replays nothing
-	lose       bool                          // drop dispatches: neither sent nor kept for a resume
+	members    map[string]bool                      // user id → in the guild
+	closed     map[string]bool                      // user id → refuses the bot's DMs
+	dms        map[string]discordapi.Channel        // user id → the bot's DM channel with them
+	nonces     map[string]nonceUse                  // author id + "/" + nonce → the message it made
+	noResume   bool                                 // refuse resumes: a new session replays nothing
+	presences  map[string]discordapi.PresenceUpdate // user id → what they show
+	lose       bool                                 // drop dispatches: neither sent nor kept for a resume
 }
 
 type nonceUse struct {
@@ -258,6 +261,32 @@ func (f *Fake) SayDM(u discordapi.User, text string, opts ...SayOpt) discordapi.
 	f.mu.Unlock()
 	f.dispatch("MESSAGE_CREATE", c)
 	return c
+}
+
+// SetPresence changes what a guild member shows: status is online, idle,
+// dnd or offline, on one kind of client (desktop, mobile or web). A bot
+// without the Presence Intent isn't told.
+func (f *Fake) SetPresence(u discordapi.User, status, client string) {
+	p := discordapi.PresenceUpdate{GuildID: f.Guild.ID, Status: status}
+	p.User.ID = u.ID
+	switch client {
+	case "desktop":
+		p.ClientStatus.Desktop = status
+	case "mobile":
+		p.ClientStatus.Mobile = status
+	case "web":
+		p.ClientStatus.Web = status
+	}
+	f.mu.Lock()
+	if f.presences == nil {
+		f.presences = map[string]discordapi.PresenceUpdate{}
+	}
+	f.presences[u.ID] = p
+	on := f.intents&discordapi.IntentGuildPresences != 0
+	f.mu.Unlock()
+	if on {
+		f.dispatch("PRESENCE_UPDATE", p)
+	}
 }
 
 // SayOpt changes a message a user sends.
@@ -655,7 +684,8 @@ func (f *Fake) gateway(w http.ResponseWriter, r *http.Request) {
 				c.Close(4004, "Authentication failed.")
 				return
 			}
-			if f.NoMessageContent && id.Intents&discordapi.IntentMessageContent != 0 {
+			if (f.NoMessageContent && id.Intents&discordapi.IntentMessageContent != 0) ||
+				(f.NoPresence && id.Intents&discordapi.IntentGuildPresences != 0) {
 				f.mu.Unlock()
 				c.Close(4014, "Disallowed intent(s).")
 				return
@@ -663,6 +693,13 @@ func (f *Fake) gateway(w http.ResponseWriter, r *http.Request) {
 			f.session, f.seq, f.log, f.live = "s"+f.id(), 0, nil, true
 			ready := discordapi.Ready{V: 10, User: f.Bot, SessionID: f.session, ResumeGatewayURL: f.GatewayURL(), Guilds: []discordapi.Guild{{ID: f.Guild.ID}}}
 			g := f.Guild
+			if f.intents&discordapi.IntentGuildPresences != 0 {
+				for _, p := range f.presences {
+					if p.Status != "offline" {
+						g.Presences = append(g.Presences, p)
+					}
+				}
+			}
 			f.mu.Unlock()
 			f.dispatch("READY", ready)
 			f.dispatch("GUILD_CREATE", g)

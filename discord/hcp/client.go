@@ -26,6 +26,10 @@ type Client struct {
 	Base  string // the API base from discovery, such as https://chat.home.example/v1
 	Token string // hcp_bridge_…
 	HTTP  *http.Client
+
+	// OnLost, if set, is called when a request got no answer: hcpd may have
+	// restarted, even when a retry then works. It must not block.
+	OnLost func()
 }
 
 // Error is an HCP protocol error (spec §9).
@@ -185,6 +189,9 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
+			}
+			if c.OnLost != nil {
+				c.OnLost()
 			}
 			// No answer (refused, reset, timed out): try again, as for a
 			// server error below. Writes are idempotent, so a request that

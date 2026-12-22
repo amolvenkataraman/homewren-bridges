@@ -112,6 +112,33 @@ func TestGatewayFatal(t *testing.T) {
 	}
 }
 
+// The Presence Intent is optional: refused, the bot connects without it, and
+// keeps saying what to fix if that isn't enough.
+func TestGatewayOptionalPresence(t *testing.T) {
+	f := fakediscord.New()
+	defer f.Close()
+	f.NoPresence = true
+	run := func(d time.Duration) error {
+		g := discordapi.NewGateway(&discordapi.REST{Base: f.API(), Token: f.Token}, discordapi.BridgeIntents)
+		g.Optional = discordapi.IntentGuildPresences
+		g.URL, g.MinBackoff = f.GatewayURL(), 10*time.Millisecond
+		ctx, cancel := context.WithTimeout(context.Background(), d)
+		defer cancel()
+		return g.Run(ctx)
+	}
+	if err := run(500 * time.Millisecond); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("the bot didn't stay connected: %v", err)
+	}
+	if id, _ := f.Counts(); id != 2 || f.Intents() != discordapi.BridgeIntents {
+		t.Fatalf("%d identifies, intents %d", id, f.Intents())
+	}
+	f.NoMessageContent = true
+	var fe *discordapi.FatalError
+	if err := run(10 * time.Second); !errors.As(err, &fe) || fe.Code != 4014 {
+		t.Fatalf("want fatal 4014, got %v", err)
+	}
+}
+
 // REST waits out a 429 (retry_after) and succeeds; multipart uploads carry
 // payload_json and files; webhook calls send no bot token.
 func TestRESTRateLimitAndFiles(t *testing.T) {

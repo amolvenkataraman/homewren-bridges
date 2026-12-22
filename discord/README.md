@@ -41,6 +41,10 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library and
    need Discord's approval for it; a household bot never gets near that.)
    The bridge also uses the unprivileged intents Guilds, Guild Messages,
    Guild Message Reactions, Direct Messages and Direct Message Reactions.
+
+   Optional: **Presence Intent** too, to see in HCP whether Discord people
+   are online, idle or in do not disturb (see "Presence"). Without it the
+   bridge works the same and shows nobody's presence.
 4. Switch **Public Bot** off, so only you can add it to servers.
 5. **OAuth2 → URL Generator**: scope `bot`; permissions *View Channels*,
    *Send Messages*, *Read Message History*, *Add Reactions*, *Attach Files*,
@@ -253,8 +257,8 @@ What the bridge does about failures, so `Restart=always` is a last resort:
 
 - One bot (one application) per bridge, so a leaked token or a ban touches
   one owner, and **Public Bot** off.
-- Only the privileged intent it needs: **Message Content**. Leave
-  *Presence* and *Server Members* off.
+- Only the privileged intents it uses: **Message Content**, and
+  **Presence** if you want to see who is online. Leave *Server Members* off.
 - Least permissions, granted per channel where you can: *View Channels*,
   *Send Messages*, *Read Message History* (catch-up needs it), *Add
   Reactions*, *Attach Files*, *Manage Webhooks* (per-person names), and
@@ -344,6 +348,25 @@ and resumes the session so nothing said during a blip is lost. Outages of
 hcpd or Discord, crashes and failed files are covered under "Running in
 production".
 
+### Presence
+
+With the Presence Intent on, the bridge reports Discord people's state to
+hcpd (`PUT /v1/bridge/users/{addr}/presence`): online (and "on their
+phone" when that's the only place), idle, do not disturb, offline. Only for
+people the bridge already knows and who are in a server the bot is in; hcpd
+shows it to the household members who share a portal with them. Discord
+shows invisible people as offline, so HCP does too. Activities and custom
+statuses are never read. The bridge repeats states every four minutes while
+its Discord session is up (hcpd forgets them after ten), and again when
+hcpd comes back.
+
+If the intent is off, Discord closes the first connection (4014); the
+bridge logs that and connects again without it, five seconds later.
+
+Nothing goes the other way: Discord's lock is red, so hcpd never lets this
+bridge know its owner's status (spec §6.12), and the bot itself shows
+Discord's default.
+
 ### Catch-up
 
 When the bridge may have missed Discord messages, it fetches them with
@@ -396,7 +419,8 @@ a bridge started before hcpd), fails Discord's REST API and CDN, and
 crashes the bridge between a post and its mapping. `catchup_test.go`
 checks each catch-up trigger (a start, a refused resume, hcpd coming back
 after events were lost) and the age and count limits, with messages dated
-in the past (`fakediscord.SayAt`), and the notice. The database is dropped
+in the past (`fakediscord.SayAt`), and the notice. `presence_test.go` checks presence
+with the intent on and off, and after hcpd restarts. The database is dropped
 afterwards. If another hcpd on the machine holds the calls port, set
 `HCP_CALLS=off` for the tests' hcpd.
 

@@ -147,6 +147,7 @@ func (b *Bridge) dmPortal(ctx context.Context, ch discordapi.Channel, u discorda
 	b.mu.Lock()
 	b.convs[conv.ID] = &conv
 	b.mu.Unlock()
+	b.presenceSeen(u.ID)
 	return &p, b.st.PutPortal(p)
 }
 

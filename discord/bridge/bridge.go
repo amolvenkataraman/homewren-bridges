@@ -191,6 +191,8 @@ type Bridge struct {
 
 	catchUpReq chan struct{} // a catch-up is wanted (after an outage)
 	waits      atomic.Int64  // transient failures persist waited out
+
+	pres presences // Discord people's presence (presence.go)
 }
 
 // New prepares a bridge; Run starts it.
@@ -207,8 +209,9 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	}
 	rest := &discordapi.REST{Base: cfg.DiscordAPI, Token: cfg.DiscordToken, HTTP: cfg.HTTP, RetryWait: cfg.MinBackoff}
 	gw := discordapi.NewGateway(rest, discordapi.BridgeIntents)
+	gw.Optional = discordapi.IntentGuildPresences // presence.go
 	gw.URL, gw.Log, gw.MinBackoff = cfg.DiscordGateway, logger, cfg.MinBackoff
-	return &Bridge{
+	b := &Bridge{
 		cfg: cfg, st: st, log: logger, dc: rest, gw: gw,
 		hcp:      &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP},
 		guilds:   map[string]bool{},
@@ -217,7 +220,10 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 		ready:    make(chan struct{}),
 
 		catchUpReq: make(chan struct{}, 1),
-	}, nil
+		pres:       newPresences(),
+	}
+	b.hcp.OnLost = b.presenceAgain // hcpd may have restarted, and it keeps presence in memory only
+	return b, nil
 }
 
 // Close releases the state without running (Run closes it itself).
@@ -262,7 +268,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	defer wg.Wait() // after cancel, before closing the state
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	errs := make(chan error, 4)
+	errs := make(chan error, 5)
 	spawn := func(f func(context.Context) error) {
 		wg.Add(1)
 		go func() {
@@ -273,6 +279,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 	spawn(b.pruneLoop)
 	spawn(b.gw.Run)
 	spawn(b.discordLoop)
+	spawn(b.presenceLoop)
 
 	select {
 	case <-b.ready:

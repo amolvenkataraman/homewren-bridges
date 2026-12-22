@@ -72,6 +72,7 @@ func (b *Bridge) onDiscord(ctx context.Context, d discordapi.Dispatch) error {
 			close(b.ready)
 		}
 		b.log.Printf("discord: connected as %s", r.User.Username)
+		b.presenceNewSession()
 		// A new session (a restart, or a session Discord wouldn't resume)
 		// replays nothing: fetch what was said meanwhile.
 		b.catchUp(ctx, "new Discord session")
@@ -89,6 +90,9 @@ func (b *Bridge) onDiscord(ctx context.Context, d discordapi.Dispatch) error {
 			}
 		}
 		b.mu.Unlock()
+		b.onPresence(g.Presences...)
+	case "PRESENCE_UPDATE":
+		return b.onPresenceUpdate(d.Data)
 	case "MESSAGE_CREATE":
 		var m discordapi.Message
 		if err := json.Unmarshal(d.Data, &m); err != nil {
@@ -327,6 +331,7 @@ func (b *Bridge) ensureMember(ctx context.Context, p *state.Portal, addr string)
 			b.mu.Lock()
 			b.convs[nc.ID] = &nc
 			b.mu.Unlock()
+			b.presenceSeen(strings.TrimPrefix(addr, Net+"/"))
 			return nil
 		}
 		last = err

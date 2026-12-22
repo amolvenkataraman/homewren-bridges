@@ -15,6 +15,7 @@ import (
 // Gateway intents the bridge asks for.
 const (
 	IntentGuilds                = 1 << 0
+	IntentGuildPresences        = 1 << 8 // privileged and optional: without it nobody's presence is known
 	IntentGuildMessages         = 1 << 9
 	IntentGuildMessageReactions = 1 << 10
 	IntentDirectMessages        = 1 << 12
@@ -176,6 +177,23 @@ type Guild struct {
 	ID       string    `json:"id"`
 	Name     string    `json:"name"`
 	Channels []Channel `json:"channels,omitempty"`
+	// Presences are those of members who aren't offline (Presence Intent).
+	Presences []PresenceUpdate `json:"presences,omitempty"`
+}
+
+// PresenceUpdate is PRESENCE_UPDATE, and an entry of a guild's presences.
+// Activities are left out: the bridge has no use for them.
+type PresenceUpdate struct {
+	User struct {
+		ID string `json:"id"`
+	} `json:"user"`
+	GuildID      string `json:"guild_id,omitempty"`
+	Status       string `json:"status"` // online | idle | dnd | offline
+	ClientStatus struct {
+		Desktop string `json:"desktop,omitempty"`
+		Mobile  string `json:"mobile,omitempty"`
+		Web     string `json:"web,omitempty"`
+	} `json:"client_status"`
 }
 
 type Ready struct {

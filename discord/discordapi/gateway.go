@@ -47,7 +47,10 @@ type Gateway struct {
 	REST    *REST
 	URL     string // optional: skip GET /gateway/bot (tests)
 	Intents int
-	Log     *log.Logger
+	// Optional intents are asked for too, and given up if Discord refuses
+	// them (privileged ones that are off in the developer portal).
+	Optional int
+	Log      *log.Logger
 	// MinBackoff is the first wait before reconnecting (default one second).
 	MinBackoff time.Duration
 
@@ -58,6 +61,7 @@ type Gateway struct {
 	sessionID string
 	resumeURL string
 
+	live       atomic.Bool // identified or resumed, and still connected
 	identifies atomic.Int64
 	resumes    atomic.Int64
 }
@@ -69,6 +73,9 @@ func NewGateway(rest *REST, intents int) *Gateway {
 
 // Counts reports identifies and resumes so far (for tests and logs).
 func (g *Gateway) Counts() (identifies, resumes int64) { return g.identifies.Load(), g.resumes.Load() }
+
+// Live reports whether the session is up: what Discord last said holds.
+func (g *Gateway) Live() bool { return g.live.Load() }
 
 func (g *Gateway) logf(f string, a ...any) {
 	if g.Log != nil {
@@ -86,12 +93,27 @@ func (g *Gateway) Run(ctx context.Context) error {
 	for {
 		start := time.Now()
 		err := g.session(ctx)
+		g.live.Store(false)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		var fe *FatalError
 		if errors.As(err, &fe) {
-			return err
+			if fe.Code != 4014 || g.Optional == 0 {
+				return err
+			}
+			// Discord doesn't say which intent it refused: try without the
+			// optional ones; if one of the others is off, that ends it.
+			g.Optional = 0
+			g.logf("discord gateway: connecting without the Presence Intent, so people's Discord presence isn't shown (switch it on in the Discord developer portal if you want it)")
+			wait := 5 * time.Second // Discord takes one identify every five seconds
+			if g.MinBackoff > 0 {
+				wait = g.MinBackoff
+			}
+			if sleep(ctx, wait) != nil {
+				return ctx.Err()
+			}
+			continue
 		}
 		g.logf("discord gateway: %v; reconnecting", err)
 		if time.Since(start) > time.Minute {
@@ -238,7 +260,7 @@ func (g *Gateway) session(ctx context.Context) error {
 		g.identifies.Add(1)
 		err = send(map[string]any{"op": OpIdentify, "d": map[string]any{
 			"token":      g.REST.Token,
-			"intents":    g.Intents,
+			"intents":    g.Intents | g.Optional,
 			"properties": map[string]string{"os": "linux", "browser": "hcp-bridges", "device": "hcp-bridges"},
 		}})
 	}
@@ -257,6 +279,9 @@ func (g *Gateway) session(ctx context.Context) error {
 				g.mu.Lock()
 				g.seq = *p.S
 				g.mu.Unlock()
+			}
+			if p.T == "READY" || p.T == "RESUMED" {
+				g.live.Store(true)
 			}
 			if p.T == "READY" {
 				var r Ready
