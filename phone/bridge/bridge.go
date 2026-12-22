@@ -103,7 +103,33 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	}
 	var err error
 	b.st, err = state.Open(filepath.Join(cfg.StateDir, "state.jsonl"))
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	b.tellDamage(b.st.Damage())
+	return b, nil
+}
+
+// tellDamage says what the state file has lost. A call among it can't be
+// ended by the bridge any more: the owner has to look.
+func (b *Bridge) tellDamage(lost []string) {
+	if len(lost) == 0 {
+		return
+	}
+	text := "The phone bridge's memory file was damaged, by a crash or a full disk. Everything readable was kept, and a copy of the file as it was is beside it."
+	call := false
+	for _, k := range lost {
+		kind, _, _ := strings.Cut(k, "/")
+		if kind == "" {
+			kind = "unknown"
+		}
+		b.log.Printf("the state file was damaged: an entry is lost (%s)", kind)
+		call = call || kind == "dialog" || kind == "unknown"
+	}
+	if call {
+		text += " It may have forgotten a call that is still up at the phone company and costs money there: look at the active calls in your account."
+	}
+	b.note(fmt.Sprintf("damaged:%d", time.Now().Unix()), text)
 }
 
 func (l *line) setUpCalls() error {
