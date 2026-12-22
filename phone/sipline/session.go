@@ -14,7 +14,9 @@ import (
 // Session timers (RFC 4028): both ends agree that a call nobody refreshes
 // is over. With a provider that takes part, a call whose home end has lost
 // its power or internet stops costing money within a few minutes, with no
-// message from us.
+// message from us. The other way round we are careful: providers get these
+// timers wrong in many ways, so a timer that runs out ends a call only
+// when no audio comes any more either.
 
 // sessionTime is what we ask for: short, as a dead call costs money.
 const (
@@ -86,6 +88,9 @@ func askSession(r *sip.Request, secs, least int, refresher string) {
 // request that settled it: "uac" or "uas".
 func (g *Leg) setSession(v, meIs string) {
 	secs, who := sessionOf(v)
+	if who == "" { // they must say, and some don't: whoever asked for the timer sees to it
+		who = "uac"
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	first := g.session.since.IsZero()
@@ -127,16 +132,21 @@ func (g *Leg) answerSession(r *sip.Request, res *sip.Response) {
 	g.setSession(v, "uas")
 }
 
-// keepSession refreshes the call half way through, if that is our part,
-// and hangs up shortly before the end if nobody did.
+// liveFor is how recent audio must be for a call to count as going on.
+const liveFor = 30 * time.Second
+
+// keepSession refreshes the call: half way through if that is our part,
+// and shortly before the end if it is theirs and they haven't. When that
+// doesn't work either and no audio comes, it hangs up.
 func (g *Leg) keepSession() {
-	tick := g.line.quick(time.Second)
-	var next time.Time
+	l := g.line
+	var next, tried time.Time
+	told := false
 	for {
 		select {
 		case <-g.gone:
 			return
-		case <-time.After(tick):
+		case <-time.After(l.quick(time.Second)):
 		}
 		g.mu.Lock()
 		s := g.session
@@ -145,24 +155,36 @@ func (g *Leg) keepSession() {
 			continue
 		}
 		all := time.Duration(s.secs) * time.Second
-		age := time.Since(s.since)
-		if age > all-min(32*time.Second, all/3) {
-			g.line.log.Printf("line %s: a call ends: the provider stopped confirming it", g.line.cfg.Name)
+		age, late := time.Since(s.since), all-min(32*time.Second, all/3)
+		if age < all/2 || age < late && !s.ours {
+			continue
+		}
+		dead := g.med.quiet() > l.quick(liveFor)
+		if dead && age > late && tried.After(s.since) {
+			l.log.Printf("line %s: a call ends: the provider doesn't confirm it any more, and no audio comes", l.cfg.Name)
 			g.Hangup()
 			return
 		}
-		if !s.ours || age < all/2 || time.Now().Before(next) {
+		if time.Now().Before(next) {
 			continue
 		}
-		next = time.Now().Add(min(10*time.Second, all/12))
-		if over := g.refresh(s, all); over {
+		wait := min(10*time.Second, all/12)
+		if age > all { // the timer is of no use with this provider
+			wait = max(wait, l.quick(time.Minute))
+			if !told {
+				told = true
+				l.log.Printf("line %s: the provider doesn't confirm a call, but its audio goes on: so does the call", l.cfg.Name)
+			}
+		}
+		next, tried = time.Now().Add(wait), time.Now()
+		if over := g.refresh(s, all); over && dead {
 			g.Hangup() // it doesn't know the call; saying so once more is harmless
 			return
 		}
 	}
 }
 
-// refresh tells the provider the call is still on. over: it isn't.
+// refresh tells the provider the call is still on. over: it says it isn't.
 func (g *Leg) refresh(s session, all time.Duration) (over bool) {
 	l := g.line
 	method := sip.INVITE
@@ -222,18 +244,23 @@ func (g *Leg) refresh(s session, all time.Duration) (over bool) {
 			}
 			return false
 		case c == 481 || c == 408:
+			g.noUpdate()
 			return true
 		case (c == 405 || c == 501) && method == sip.UPDATE:
 			method, auth = sip.INVITE, nil
-			g.mu.Lock()
-			g.session.update = false
-			g.mu.Unlock()
+			g.noUpdate()
 		default:
+			if c != 491 { // 491: both of us at once
+				g.noUpdate()
+			}
 			return false
 		}
 	}
 	return false
 }
+
+// noUpdate: the next refresh is a re-INVITE, which every provider knows.
+func (g *Leg) noUpdate() { g.mu.Lock(); g.session.update = false; g.mu.Unlock() }
 
 // offer describes our side again, unchanged.
 func (g *Leg) offer() []byte {
