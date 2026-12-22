@@ -61,12 +61,13 @@ Everything here was tested against fake providers only, never a real one.
 
 In the web app: *Settings › Bridges › Add a bridge › Phone number*, choose
 the provider, and keep the token it shows once (`HCP_BRIDGE_TOKEN`). Then an
-**admin** turns on *Carries calls* for it under *Admin › Bridges*. Until then
-only texts work.
+**admin**, under *Admin › Bridges*, approves it (these companies are on HCP's
+refused list, so a bridge made by someone who isn't an admin waits for that)
+and turns on *Carries calls*. Until then only texts work.
 
 Or by API: `POST /v1/me/bridges` with `{"net": "tel", "name": "Phone",
 "federated": false, "reaches": ["sip.telnyx.com", "api.telnyx.com"]}`, then
-`PATCH /v1/admin/bridges/{id}` with `{"allow_calls": true}`.
+`PATCH /v1/admin/bridges/{id}` with `{"allow_refused": true, "allow_calls": true}`.
 
 ## 2. Configure
 
