@@ -41,13 +41,15 @@ type Bridge struct {
 	lines  []*line
 	spool  string
 
-	mu     sync.Mutex
-	calls  map[string]*phoneCall // by HCP call id
-	recent map[string]hcp.Call   // the latest news of calls we don't know (yet)
-	files  map[string]published
+	mu      sync.Mutex
+	calls   map[string]*phoneCall // by HCP call id
+	recent  map[string]hcp.Call   // the latest news of calls we don't know (yet)
+	files   map[string]published
+	dialled map[string]time.Time // calls placed, so none is placed twice
 
-	work sync.WaitGroup // calls, and what they still have to report
-	kick chan struct{}  // voicemail is waiting
+	work  sync.WaitGroup // calls, and what they still have to report
+	kick  chan struct{}  // voicemail is waiting
+	notes chan struct{}  // so is a note to the owner
 }
 
 // line is one phone number at work.
@@ -74,7 +76,7 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 		logger = log.Default()
 	}
 	b := &Bridge{cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
-		spool: filepath.Join(cfg.StateDir, "voicemail"), calls: map[string]*phoneCall{}, recent: map[string]hcp.Call{}, files: map[string]published{}, kick: make(chan struct{}, 1)}
+		spool: filepath.Join(cfg.StateDir, "voicemail"), calls: map[string]*phoneCall{}, recent: map[string]hcp.Call{}, files: map[string]published{}, kick: make(chan struct{}, 1), notes: make(chan struct{}, 1), dialled: map[string]time.Time{}}
 	if b.wsHTTP == nil {
 		b.wsHTTP = hcp.NewHTTPClient()
 	}
@@ -108,8 +110,9 @@ func (l *line) setUpCalls() error {
 		return err
 	}
 	if l.b.cfg.Fast {
-		sc.Keepalive = 500 * time.Millisecond
+		sc.Keepalive, sc.Fast = 500*time.Millisecond, true
 	}
+	sc.Journal = ends{l}
 	if sc.Plaintext {
 		log.Printf("WARNING: line %s allows UNENCRYPTED calls: anyone between this server and the phone company can listen. Remove sip.allow_unencrypted once the provider's encryption is on.", l.ID)
 	}
@@ -120,6 +123,13 @@ func (l *line) setUpCalls() error {
 		return err
 	}
 	l.sip.OnCall = l.incoming
+	l.sip.OnStuck = func(d sipline.Dialog) {
+		who := "a hidden number"
+		if d.Number != "" {
+			who = numbers.Format(d.Number)
+		}
+		l.b.note("stuck:"+d.ID, fmt.Sprintf("A call on %s with %s is over here, but the phone company can't be reached to be told so. It may go on costing money there. The bridge keeps trying for a day; to be sure, look at the active calls in your account at %s.", l.Label, who, l.Provider))
+	}
 	if _, err := l.greeting(); err != nil {
 		return fmt.Errorf("line %s: voicemail greeting: %w", l.ID, err)
 	}
@@ -176,6 +186,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		}
 	}
 	spawn(b.voicemailLoop)
+	spawn(b.noteLoop)
 	spawn(b.webhooks)
 	spawn(b.follow)
 	select {
@@ -395,10 +406,24 @@ func (b *Bridge) portal(ctx context.Context, number, open string) (string, error
 	if err != nil {
 		return "", err
 	}
+	if c.Request == "declined" {
+		return "", &hcp.Error{Status: 403, Code: "reach.denied", Message: "the owner declined this person"}
+	}
 	if err := b.st.Put("conv/"+c.ID, number); err != nil {
 		return "", err
 	}
 	return c.ID, b.st.Put("portal/"+number, c.ID)
+}
+
+// portalGone forgets a chat the server no longer lets us use, so that
+// portal asks about it again: it was declined, left or removed.
+func (b *Bridge) portalGone(number string, err error) bool {
+	if !hcp.IsCode(err, "not_found") && !hcp.IsCode(err, "bridge.act_as") {
+		return false
+	}
+	b.st.Delete("portal/" + number)
+	b.st.Delete("user/" + number)
+	return true
 }
 
 // onOpen answers someone who typed tel/<number> in New chat.
@@ -522,6 +547,55 @@ func (b *Bridge) tell(ctx context.Context, txn, text string) error {
 	return err
 }
 
+// note tells the owner something as soon as the server takes it, over
+// restarts of either.
+func (b *Bridge) note(txn, text string) {
+	if b.st.Get("told/"+txn, new(time.Time)) {
+		return
+	}
+	b.st.Put("note/"+txn, text)
+	poke(b.notes)
+}
+
+func (b *Bridge) noteLoop(ctx context.Context) error {
+	for {
+		left := false
+		for _, k := range b.st.Keys("note/") {
+			var text string
+			if !b.st.Get(k, &text) {
+				continue
+			}
+			txn := strings.TrimPrefix(k, "note/")
+			if err := b.tell(ctx, txn, text); err != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				b.log.Printf("a note to the owner (tried again): %v", err)
+				left = true
+				continue
+			}
+			b.st.Put("told/"+txn, time.Now().UTC())
+			b.st.Delete(k)
+		}
+		for _, k := range b.st.Keys("told/") {
+			var at time.Time
+			if b.st.Get(k, &at) && time.Since(at) > 48*time.Hour {
+				b.st.Delete(k)
+			}
+		}
+		var again <-chan time.Time
+		if left {
+			again = time.After(b.short(30 * time.Second))
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-b.notes:
+		case <-again:
+		}
+	}
+}
+
 func (b *Bridge) status() string {
 	var out []string
 	for _, l := range b.lines {
@@ -541,39 +615,13 @@ func (b *Bridge) status() string {
 			s += ", texts don't work (" + bad + ")"
 		}
 		u := l.used()
-		out = append(out, fmt.Sprintf("%s. Today: %d of %d calls, %d of %d minutes, %d of %d texts.", s, u.Calls, l.MaxCallsPerDay, (u.Seconds+59)/60, l.MaxMinutesPerDay, u.Texts, l.MaxTextsPerDay))
-	}
-	return strings.Join(out, "\n")
-}
-
-// use is what a line has spent in a day (UTC).
-type use struct {
-	Calls   int `json:"calls"`
-	Seconds int `json:"seconds"`
-	Texts   int `json:"texts"`
-}
-
-func (l *line) useKey(daysAgo int) string {
-	return "use/" + l.ID + "/" + time.Now().UTC().AddDate(0, 0, -daysAgo).Format("2006-01-02")
-}
-
-func (l *line) used() use {
-	var u use
-	l.b.st.Get(l.useKey(0), &u)
-	return u
-}
-
-func (l *line) spend(add use) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	u := l.used()
-	u.Calls, u.Seconds, u.Texts = u.Calls+add.Calls, u.Seconds+add.Seconds, u.Texts+add.Texts
-	for _, k := range l.b.st.Keys("use/" + l.ID + "/") {
-		if k < l.useKey(7) {
-			l.b.st.Delete(k)
+		out = append(out, fmt.Sprintf("%s. Today: %d of %d calls out, %d of %d minutes out, %d of %d minutes in, %d of %d minutes of voicemail, %d of %d texts.", s, u.Calls, l.MaxCallsPerDay,
+			(u.Seconds+59)/60, l.MaxMinutesPerDay, (u.In+59)/60, l.MaxMinutesInPerDay, (u.Voice+59)/60, l.MaxVoicemailMinutesPerDay, u.Texts, l.MaxTextsPerDay))
+		if l.sip != nil && l.sip.Ending() > 0 {
+			out = append(out, fmt.Sprintf("%d calls are over here, but the phone company doesn't know yet.", l.sip.Ending()))
 		}
 	}
-	return l.b.st.Put(l.useKey(0), u)
+	return strings.Join(out, "\n")
 }
 
 func sleepCtx(ctx context.Context, d time.Duration) error {

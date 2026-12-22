@@ -52,6 +52,9 @@ type Config struct {
 	RTPLow, RTPHigh int            // local UDP ports; 0 for any
 	RootCAs         *x509.CertPool // tests
 	Keepalive       time.Duration  // tests; 25 s
+	Journal         Journal        // the calls to end after a crash
+	Session         int            // tests: seconds of session timer
+	Fast            bool           // tests: short waits
 }
 
 // Line is a running line.
@@ -62,6 +65,9 @@ type Line struct {
 	port   int
 	domain string
 	OnCall func(*Leg) // an incoming call; set before Run
+	// OnStuck hears of a call that is over here while the provider can't be
+	// told so; set before Run.
+	OnStuck func(Dialog)
 
 	ua    *sipgo.UserAgent
 	cl    *sipgo.Client
@@ -77,6 +83,12 @@ type Line struct {
 	registered bool
 	why        string
 	poke       chan struct{}
+	ready      chan struct{} // closes when the line works again
+	open       int           // calls being ended
+
+	ctx     context.Context // ends when Run does
+	stop    context.CancelFunc
+	closers sync.WaitGroup
 }
 
 func init() { sip.SetDefaultLogger(slog.New(slog.DiscardHandler)) } // it logs whole messages, numbers and all
@@ -92,7 +104,11 @@ func New(cfg Config, logger *log.Logger) (*Line, error) {
 	if cfg.Keepalive == 0 {
 		cfg.Keepalive = 25 * time.Second
 	}
-	l := &Line{cfg: cfg, log: logger, legs: map[string]*Leg{}, why: "not connected yet", poke: make(chan struct{}, 1)}
+	l := &Line{cfg: cfg, log: logger, legs: map[string]*Leg{}, why: "not connected yet", poke: make(chan struct{}, 1), ready: make(chan struct{})}
+	l.ctx, l.stop = context.WithCancel(context.Background())
+	if l.cfg.Journal == nil {
+		l.cfg.Journal = &memory{}
+	}
 	host, port, err := net.SplitHostPort(cfg.Server)
 	if err != nil {
 		host, port = cfg.Server, "5060"
@@ -154,6 +170,10 @@ func (l *Line) setStatus(ok bool, why string) {
 	l.mu.Lock()
 	changed := l.registered != ok || l.why != why
 	l.registered, l.why = ok, why
+	if changed && ok {
+		close(l.ready)
+		l.ready = make(chan struct{})
+	}
 	l.mu.Unlock()
 	if !changed {
 		return
@@ -243,6 +263,7 @@ func (l *Line) connect(ctx context.Context, next bool) error {
 func (l *Line) Run(ctx context.Context) error {
 	defer l.ua.Close()
 	defer l.hangupAll()
+	l.leftovers()
 	if l.cfg.Transport == "udp" {
 		addr := ":0"
 		if l.cfg.Trunk && l.cfg.Listen != "" {
@@ -659,7 +680,7 @@ func (l *Line) onInvite(r *sip.Request, tx sip.ServerTransaction) {
 		l.respond(r, tx, 500, "Server Internal Error")
 		return
 	}
-	leg.Incoming, leg.theirs = true, d
+	leg.Incoming, leg.theirs, leg.session.update = true, d, lists(r, "Allow", "UPDATE")
 	leg.accept(r, tx)
 }
 
@@ -679,6 +700,7 @@ func (l *Line) onBye(r *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	l.respond(r, tx, 200, "OK")
+	l.cfg.Journal.Drop(leg.id) // the provider knows
 	leg.finish(Event{Kind: Ended, Code: 200, Far: true})
 }
 
@@ -702,11 +724,12 @@ func (l *Line) hangupAll() {
 		wg.Go(func() { g.Hangup(); <-g.gone })
 	}
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { wg.Wait(); l.closers.Wait(); close(done) }()
 	select {
 	case <-done:
-	case <-time.After(3 * time.Second):
+	case <-time.After(3 * time.Second): // the journal has the rest, for the next start
 	}
+	l.stop()
 }
 
 func token() string { return sip.GenerateTagN(20) }

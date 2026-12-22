@@ -528,6 +528,11 @@ func (c *Client) StartCall(ctx context.Context, conv, line string) (Call, error)
 	return r.Call, err
 }
 
+// MissedCall logs a call that can't be taken, without ringing anyone.
+func (c *Client) MissedCall(ctx context.Context, conv, line string) error {
+	return c.Do(ctx, "POST", "/bridge/conversations/"+url.PathEscape(conv)+"/call", "", map[string]any{"line": line, "missed": true}, nil)
+}
+
 // Progress reports how a call goes at the far side.
 func (c *Client) Progress(ctx context.Context, call, state, reason string) error {
 	in := map[string]string{"state": state}

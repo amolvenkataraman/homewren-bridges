@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"hcp-bridges/phone/bridge"
+	"hcp-bridges/phone/fakesip"
 	"hcp-bridges/phone/faketext"
 )
 
@@ -45,7 +46,7 @@ func (r *rig) request() request {
 // A text the server won't ever take mustn't hold up the ones behind it, and
 // mustn't vanish either.
 func TestOneRefusedText(t *testing.T) {
-	r := newRig(t, "twilio", textsOnly)
+	r := newRig(t, "twilio", nil)
 	r.strangers("requests")
 	r.txt.Receive(faketext.Message{From: stranger, To: line, Text: "buy this"})
 	r.alice.must("POST", "/requests/"+r.request().Conv.ID+"/decline", nil, nil)
@@ -54,7 +55,18 @@ func TestOneRefusedText(t *testing.T) {
 	r.strangers("allow")
 	r.txt.Receive(faketext.Message{From: friend, To: line, Text: "Dinner?"})
 	r.alice.got("the friend's text", says("Dinner?"))
-	r.alice.got("a note about the other", has("+1 604 555 0142", "wasn't brought over"))
+	r.alice.got("a note about the other", has("+1 604 555 0142", "wasn't brought over", "declined"))
+	r.txt.Receive(faketext.Message{From: stranger, To: line, Text: "last chance to buy this"})
+	r.txt.Receive(faketext.Message{From: friend, To: line, Text: "Or lunch?"})
+	r.alice.got("the next one", says("Or lunch?"))
+	if n := r.alice.count(has("wasn't brought over")); n != 1 {
+		t.Errorf("%d notes in a day", n)
+	}
+	c, err := r.sip.Call(stranger, line, fakesip.Phone{}) // no phone rings, and no voicemail answers
+	if err != nil {
+		t.Fatal(err)
+	}
+	down(t, c)
 	if r.alice.count(has("buy this")) != 0 {
 		t.Error("the note repeats what the text said, or it came")
 	}

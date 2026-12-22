@@ -308,9 +308,7 @@ func (b *Bridge) refusedList() string {
 // receiveOne brings one text home, or gives up on it out loud.
 func (l *line) receiveOne(ctx context.Context, in texts.In) error {
 	err := l.deliver(ctx, in)
-	if hcp.IsCode(err, "not_found") { // the chat is gone: make it again, once
-		l.b.st.Delete("portal/" + in.From)
-		l.b.st.Delete("user/" + in.From)
+	if l.b.portalGone(in.From, err) {
 		err = l.deliver(ctx, in)
 	}
 	switch {

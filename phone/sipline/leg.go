@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -66,7 +67,11 @@ type Leg struct {
 	target   sip.Uri
 	routes   []string
 	invite   *sip.Request // ours
-	final    chan int     // incoming: what to answer
+	peer     string       // the provider's server this call is with
+	since    time.Time    // up since
+	paid     bool         // the provider has, or may have, a call to end
+	session  session
+	final    chan int // incoming: what to answer
 	ctx      context.Context
 	cancel   context.CancelFunc
 
@@ -166,8 +171,13 @@ func (g *Leg) fill() {
 			silence[i] = c.Encode(0)
 		}
 		g.med.write(g, &rtp.Packet{Header: rtp.Header{SequenceNumber: n, Timestamp: uint32(n) * audio.Frame, PayloadType: uint8(c)}, Payload: silence})
-		if g.med.quiet() > 2*time.Minute { // the provider is gone without a word
-			go g.Hangup()
+		limit := 2 * time.Minute
+		if g.med.held() {
+			limit = 15 * time.Minute // on hold some say nothing at all
+		}
+		if g.med.quiet() > limit { // the provider is gone without a word
+			g.Hangup()
+			return
 		}
 	}
 }
@@ -179,7 +189,8 @@ func (g *Leg) emit(e Event) {
 	}
 }
 
-// finish ends the call once.
+// finish ends the call once. Unless the provider ended it, it is told, for
+// as long as it takes.
 func (g *Leg) finish(e Event) {
 	g.mu.Lock()
 	if g.state == 2 {
@@ -187,7 +198,11 @@ func (g *Leg) finish(e Event) {
 		return
 	}
 	g.state = 2
+	tell, d := g.paid && !e.Far, g.dialog()
 	g.mu.Unlock()
+	if tell {
+		g.line.end(d)
+	}
 	g.cancel()
 	g.med.close()
 	g.line.mu.Lock()
@@ -195,6 +210,26 @@ func (g *Leg) finish(e Event) {
 	g.line.mu.Unlock()
 	close(g.gone)
 	g.emit(e)
+}
+
+// dialog is what a BYE needs; g.mu is held.
+func (g *Leg) dialog() Dialog {
+	d := Dialog{ID: g.id, Number: g.Number, Local: g.local.String(), LocalTag: g.localTag, FarTag: g.fromTag, Target: g.target.String(),
+		Routes: g.routes, Seq: g.seq, Peer: g.peer, Up: g.since}
+	if to, ok := g.remote.(*sip.ToHeader); ok {
+		d.Remote = to.Address.String()
+	}
+	return d
+}
+
+// owed writes the call down before it can cost anything: from here on it
+// is ended at the provider, whatever happens to us. g.mu is held, so no
+// hangup can overtake it.
+func (g *Leg) owed() {
+	g.paid, g.since = true, time.Now().UTC()
+	if err := g.line.cfg.Journal.Save(g.dialog()); err != nil {
+		g.line.log.Printf("line %s: writing down a call: %v", g.line.cfg.Name, err)
+	}
 }
 
 func (g *Leg) mine(r *sip.Request) bool {
@@ -242,9 +277,10 @@ func (g *Leg) dial() {
 	l.mu.Lock()
 	ip := l.local
 	l.mu.Unlock()
-	body := writeSDP(g.sdpID, 1, ip, g.med.port(), ourCodecs, dtmfPT, key, crypto)
+	body := writeSDP(g.sdpID, 1, ip, g.med.port(), ourCodecs, dtmfPT, key, crypto, "")
+	secs, least := l.sessionTime()
 	var auth *sip.Response
-	for try := 0; ; try++ {
+	for asked := false; ; {
 		g.mu.Lock()
 		if g.state != 0 {
 			g.mu.Unlock()
@@ -257,7 +293,8 @@ func (g *Leg) dial() {
 		// Who is calling: providers look at one or another of these.
 		r.AppendHeader(sip.NewHeader("P-Asserted-Identity", "<sip:"+l.cfg.Number+"@"+l.domain+">"))
 		r.AppendHeader(sip.NewHeader("P-Preferred-Identity", "<sip:"+l.cfg.Number+"@"+l.domain+">"))
-		r.AppendHeader(sip.NewHeader("Allow", "INVITE, ACK, CANCEL, BYE, UPDATE, OPTIONS, INFO"))
+		r.AppendHeader(sip.NewHeader("Allow", allow))
+		askSession(r, secs, least, "")
 		r.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 		r.SetBody(body)
 		if auth != nil {
@@ -270,9 +307,15 @@ func (g *Leg) dial() {
 		if res == nil {
 			return // over
 		}
-		if (res.StatusCode == 401 || res.StatusCode == 407) && try == 0 {
-			auth = res
+		if (res.StatusCode == 401 || res.StatusCode == 407) && !asked {
+			auth, asked = res, true
 			continue
+		}
+		if res.StatusCode == 422 { // it wants longer session timers
+			if n, _ := strconv.Atoi(strings.TrimSpace(header(res, "Min-SE"))); n > secs && n <= 7200 {
+				secs, least, auth, asked = n, n, nil, false
+				continue
+			}
 		}
 		reason := res.Reason
 		if h := res.GetHeader("Reason"); h != nil {
@@ -294,6 +337,8 @@ func (g *Leg) tryInvite(r *sip.Request) *sip.Response {
 	}
 	defer tx.Terminate()
 	early, cancelled, heard := false, false, false
+	settled := make(chan struct{})
+	defer close(settled)
 	over := g.ctx.Done()
 	var giveUp <-chan time.Time
 	for {
@@ -302,12 +347,15 @@ func (g *Leg) tryInvite(r *sip.Request) *sip.Response {
 			over = nil
 			if heard {
 				cancelled = true
-				go g.sendCancel(r)
+				go g.cancelling(r, settled)
 			}
-			giveUp = time.After(10 * time.Second)
+			giveUp = time.After(70 * time.Second) // a 200 that crossed our CANCEL still has to be ended
 		case <-giveUp:
 			return nil
 		case <-tx.Done():
+			if heard && !cancelled { // the connection went while it rang: it may still be ringing there
+				go g.cancelling(r, nil)
+			}
 			g.finish(Event{Kind: Ended, Code: 408, Reason: "The provider didn't answer."})
 			return nil
 		case res := <-tx.Responses():
@@ -315,7 +363,7 @@ func (g *Leg) tryInvite(r *sip.Request) *sip.Response {
 			case res.IsProvisional():
 				if over == nil && !cancelled {
 					cancelled = true
-					go g.sendCancel(r)
+					go g.cancelling(r, settled)
 				}
 				heard = true
 				if d, err := parseSDP(res.Body()); err == nil && !early {
@@ -330,9 +378,6 @@ func (g *Leg) tryInvite(r *sip.Request) *sip.Response {
 			case res.IsSuccess():
 				g.established(res, early)
 				go g.watch2xx(tx)
-				if over == nil { // it answered as we gave up
-					g.bye()
-				}
 				select { // hold the transaction for repeats of the 200
 				case <-tx.Done():
 				case <-time.After(32 * time.Second):
@@ -367,20 +412,26 @@ func (g *Leg) established(res *sip.Response, early bool) {
 	if c := res.Contact(); c != nil {
 		g.target = c.Address
 	}
+	g.peer = g.invite.Destination()
+	g.session.update = lists(res, "Allow", "UPDATE")
 	rr := res.GetHeaders("Record-Route")
 	g.routes = nil
 	for i := len(rr) - 1; i >= 0; i-- {
 		g.routes = append(g.routes, rr[i].Value())
 	}
+	g.owed()
 	dead := g.state == 2
 	if !dead {
 		g.state = 1
 	}
+	d0 := g.dialog()
 	g.mu.Unlock()
 	g.ack()
-	if dead {
+	if dead { // it answered as we gave up
+		g.line.end(d0)
 		return
 	}
+	g.setSession(header(res, "Session-Expires", "x"), "uac")
 	d, err := parseSDP(res.Body())
 	if err == nil {
 		err = g.up(d)
@@ -389,7 +440,6 @@ func (g *Leg) established(res *sip.Response, early bool) {
 	}
 	if err != nil {
 		g.line.log.Printf("line %s: the provider's answer can't be used: %v", g.line.cfg.Name, err)
-		g.bye()
 		g.finish(Event{Kind: Ended, Code: 488, Reason: "The call couldn't be encrypted, so it was dropped."})
 		return
 	}
@@ -415,7 +465,25 @@ func (g *Leg) ack() {
 	g.line.cl.WriteRequest(r, g.line.via)
 }
 
-func (g *Leg) sendCancel(inv *sip.Request) {
+// cancelling takes back an INVITE that rings, until the provider confirms
+// it, the call is settled, or no phone would ring any longer.
+func (g *Leg) cancelling(inv *sip.Request, settled <-chan struct{}) {
+	end := time.Now().Add(90 * time.Second)
+	for wait := time.Second; time.Now().Before(end); wait = min(2*wait, 10*time.Second) {
+		if g.sendCancel(inv) {
+			return
+		}
+		select {
+		case <-settled:
+			return
+		case <-g.line.ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+func (g *Leg) sendCancel(inv *sip.Request) bool {
 	r := sip.NewRequest(sip.CANCEL, inv.Recipient)
 	r.AppendHeader(sip.HeaderClone(inv.Via()))
 	r.AppendHeader(sip.HeaderClone(inv.From()))
@@ -430,26 +498,8 @@ func (g *Leg) sendCancel(inv *sip.Request) {
 	r.SetBody(nil)
 	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
 	defer stop()
-	g.line.cl.Do(ctx, r, noChange)
-}
-
-func (g *Leg) bye() {
-	g.mu.Lock()
-	g.seq++
-	r := g.inDialog(sip.BYE, g.seq)
-	g.mu.Unlock()
-	ctx, stop := context.WithTimeout(context.Background(), 5*time.Second)
-	defer stop()
-	res, err := g.line.do(ctx, r)
-	if err == nil && (res.StatusCode == 401 || res.StatusCode == 407) {
-		g.mu.Lock()
-		g.seq++
-		r = g.inDialog(sip.BYE, g.seq)
-		g.mu.Unlock()
-		if g.line.authorize(r, res) == nil {
-			g.line.do(ctx, r)
-		}
-	}
+	res, err := g.line.cl.Do(ctx, r, noChange)
+	return err == nil && res.StatusCode < 500
 }
 
 // Hangup ends the call from our side: cancel, refuse or bye.
@@ -461,7 +511,6 @@ func (g *Leg) Hangup() {
 	case st == 2:
 	case st == 1:
 		g.finish(Event{Kind: Ended, Code: 200})
-		g.bye()
 	case in:
 		g.Reject(480)
 	default:
@@ -494,6 +543,7 @@ func (g *Leg) accept(r *sip.Request, tx sip.ServerTransaction) {
 	h := r.From().AsTo()
 	g.remote = &h
 	g.target = r.Contact().Address
+	g.peer = r.Source()
 	for _, rr := range r.GetHeaders("Record-Route") {
 		g.routes = append(g.routes, rr.Value())
 	}
@@ -502,12 +552,16 @@ func (g *Leg) accept(r *sip.Request, tx sip.ServerTransaction) {
 	var once sync.Once
 	tx.OnCancel(func(*sip.Request) { once.Do(func() { close(cancelled) }) })
 
+	var agreed []sip.Header // on every 200: the session timer
 	reply := func(code int, reason string, body []byte) error {
 		res := sip.NewResponseFromRequest(r, code, reason, body)
 		res.To().Params.Add("tag", g.localTag)
 		res.AppendHeader(l.contact())
 		if body != nil {
 			res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			for _, h := range agreed {
+				res.AppendHeader(h)
+			}
 		}
 		return tx.Respond(res)
 	}
@@ -547,9 +601,16 @@ func (g *Leg) accept(r *sip.Request, tx sip.ServerTransaction) {
 		return
 	}
 	g.state, g.answer = 1, body
+	g.owed()
 	g.mu.Unlock()
+	timer := sip.NewResponseFromRequest(r, 200, "OK", nil)
+	g.answerSession(r, timer)
+	for _, n := range []string{"Supported", "Session-Expires", "Require"} {
+		agreed = append(agreed, timer.GetHeaders(n)...)
+	}
+	agreed = append(agreed, sip.NewHeader("Allow", allow))
 	if reply(200, "OK", body) != nil {
-		g.finish(Event{Kind: Ended, Code: 487, Far: true})
+		g.finish(Event{Kind: Ended, Code: 487})
 		return
 	}
 	go g.fill()
@@ -593,7 +654,7 @@ func (g *Leg) describe(d *sdp) []byte {
 	g.version++
 	v := g.version
 	g.mu.Unlock()
-	return writeSDP(g.sdpID, v+1, ip, g.med.port(), []audio.Codec{g.Codec()}, d.dtmf, key, d.tag)
+	return writeSDP(g.sdpID, v+1, ip, g.med.port(), []audio.Codec{g.Codec()}, d.dtmf, key, d.tag, answerDir(d.dir))
 }
 
 // reinvite answers a change inside the call: a session refresh, a new
@@ -625,10 +686,7 @@ func (g *Leg) reinvite(r *sip.Request, tx sip.ServerTransaction) {
 		}
 		body = g.describe(d)
 	} else if r.IsInvite() { // they want our offer again
-		g.med.mu.Lock()
-		d := &sdp{secure: g.med.secure, tag: "1", dtmf: g.med.dtmfPT}
-		g.med.mu.Unlock()
-		body = g.describe(d)
+		body = g.offer()
 	}
 	if c := r.Contact(); c != nil {
 		g.mu.Lock()
@@ -640,6 +698,7 @@ func (g *Leg) reinvite(r *sip.Request, tx sip.ServerTransaction) {
 	if body != nil {
 		res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 	}
+	g.answerSession(r, res)
 	tx.Respond(res)
 	if r.IsInvite() {
 		select {
@@ -649,6 +708,8 @@ func (g *Leg) reinvite(r *sip.Request, tx sip.ServerTransaction) {
 		}
 	}
 }
+
+const allow = "INVITE, ACK, CANCEL, BYE, UPDATE, OPTIONS, INFO"
 
 func noChange(*sipgo.Client, *sip.Request) error { return nil }
 

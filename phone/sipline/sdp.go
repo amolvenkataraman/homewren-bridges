@@ -26,8 +26,8 @@ type sdp struct {
 	key    []byte         // its SDES master key and salt
 	tag    string         // its crypto line's tag
 	codecs []audio.Codec
-	dtmf   uint8 // its telephone-event payload type, 0 for none
-	hold   bool  // sendonly or inactive: it won't listen
+	dtmf   uint8  // its telephone-event payload type, 0 for none
+	dir    string // sendonly, recvonly, inactive; "" is both ways
 }
 
 var (
@@ -73,11 +73,15 @@ func parseSDP(b []byte) (*sdp, error) {
 				host = strings.SplitN(f[2], "/", 2)[0]
 			}
 		case 'a':
-			if v == "sendonly" || v == "inactive" {
-				d.hold = d.hold || in || port == 0
-			}
-			if v == "sendrecv" && in {
-				d.hold = false
+			switch v { // for the whole call before the audio section, or in it
+			case "sendonly", "recvonly", "inactive":
+				if in || port == 0 {
+					d.dir = v
+				}
+			case "sendrecv":
+				if in {
+					d.dir = ""
+				}
 			}
 			if !in {
 				continue
@@ -105,6 +109,9 @@ func parseSDP(b []byte) (*sdp, error) {
 		return nil, errNoAudio
 	}
 	d.addr = netip.AddrPortFrom(ip.Unmap(), uint16(port))
+	if ip.IsUnspecified() { // the old way to say hold
+		d.dir = "inactive"
+	}
 	for _, pt := range pts {
 		n := names[pt]
 		switch {
@@ -130,8 +137,19 @@ func newKey() []byte {
 	return k
 }
 
+// answerDir is our side of their direction (RFC 3264 §6.1).
+func answerDir(theirs string) string {
+	switch theirs {
+	case "sendonly":
+		return "recvonly"
+	case "recvonly":
+		return "sendonly"
+	}
+	return theirs
+}
+
 // writeSDP describes our side. codecs is what we offer, or the one we chose.
-func writeSDP(id uint64, version int, ip netip.Addr, port int, codecs []audio.Codec, dtmf uint8, key []byte, tag string) []byte {
+func writeSDP(id uint64, version int, ip netip.Addr, port int, codecs []audio.Codec, dtmf uint8, key []byte, tag, dir string) []byte {
 	var b strings.Builder
 	fam := "IP4"
 	if ip.Is6() {
@@ -158,6 +176,9 @@ func writeSDP(id uint64, version int, ip netip.Addr, port int, codecs []audio.Co
 	if dtmf != 0 {
 		fmt.Fprintf(&b, "a=rtpmap:%d telephone-event/8000\r\na=fmtp:%d 0-15\r\n", dtmf, dtmf)
 	}
-	b.WriteString("a=ptime:20\r\na=sendrecv\r\n")
+	if dir == "" {
+		dir = "sendrecv"
+	}
+	b.WriteString("a=ptime:20\r\na=" + dir + "\r\n")
 	return []byte(b.String())
 }

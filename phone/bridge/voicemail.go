@@ -257,6 +257,9 @@ func (b *Bridge) voicemailLoop(ctx context.Context) error {
 			if err := b.postVoicemail(ctx, strings.TrimSuffix(filepath.Base(w), ".wav")); err != nil && ctx.Err() == nil {
 				b.log.Printf("posting a voicemail (kept, tried again): %v", err)
 				left = true
+				if permanent(err) {
+					b.note("vm:"+filepath.Base(w), "A voicemail can't be brought over: the server refused it ("+err.Error()+"). It is kept on the bridge's computer as "+w+" and tried again.")
+				}
 			}
 		}
 		var again <-chan time.Time
@@ -303,6 +306,12 @@ func (b *Bridge) postVoicemail(ctx context.Context, id string) error {
 		return b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(n.Number), in, nil)
 	}
 	err = send()
+	if b.portalGone(n.Number, err) {
+		if conv, err = b.portal(ctx, n.Number, ""); err != nil {
+			return err
+		}
+		err = send()
+	}
 	if in.Voicemail != nil && (hcp.IsCode(err, "bad_request") || hcp.IsCode(err, "not_found")) {
 		b.log.Printf("posting a voicemail without its call: %v", err)
 		in.Voicemail = nil

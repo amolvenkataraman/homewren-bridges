@@ -44,7 +44,8 @@ type phoneCall struct {
 	deadline time.Time
 	vm       *voicemail
 	hung     bool
-	n        int // samples of tone played
+	paid     *meter // the time it may still take
+	n        int    // samples of tone played
 
 	route atomic.Pointer[route]
 }
@@ -86,7 +87,7 @@ func (b *Bridge) onCall(c hcp.Call) {
 	}
 	// Dial only for what a person's own device started, and only while it
 	// is fresh: never for a replayed event.
-	if c.State != "ringing" || c.From != nil || theirs(c) || c.Remote.State != "dialing" {
+	if c.State != "ringing" || c.From != nil || c.Remote.Addr == "" || theirs(c) || c.Remote.State != "dialing" {
 		return
 	}
 	id, ok := strings.CutPrefix(c.Line.ID, b.self.ID+"/")
@@ -99,8 +100,20 @@ func (b *Bridge) onCall(c hcp.Call) {
 	}
 	p = l.newCall(numberOf(c.Remote.Addr))
 	b.mu.Lock()
-	b.calls[c.ID] = p
+	_, twice := b.dialled[c.ID]
+	if !twice {
+		for id, at := range b.dialled {
+			if time.Since(at) > time.Hour {
+				delete(b.dialled, id)
+			}
+		}
+		b.dialled[c.ID] = time.Now()
+		b.calls[c.ID] = p
+	}
 	b.mu.Unlock()
+	if twice { // late news of a call that has been and gone
+		return
+	}
 	b.work.Go(func() { p.dial(c) })
 }
 
@@ -126,11 +139,16 @@ func (p *phoneCall) tell(c hcp.Call) {
 	}
 }
 
-// take counts a call against the line's limit; give gives it back.
-func (l *line) take() bool {
+// take counts a call against the line's limit; give gives it back. Calls
+// coming in leave one place for calling out.
+func (l *line) take(in bool) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.calls >= l.MaxCalls {
+	limit := l.MaxCalls
+	if in && limit > 1 {
+		limit--
+	}
+	if l.calls >= limit {
 		return false
 	}
 	l.calls++
@@ -174,12 +192,11 @@ func (p *phoneCall) dial(c hcp.Call) {
 		refuse("failed", err.Error())
 		return
 	}
-	u := l.used()
-	if u.Calls >= l.MaxCallsPerDay || u.Seconds >= 60*l.MaxMinutesPerDay {
+	if l.used().Calls >= l.MaxCallsPerDay || l.room(minuteOut) == 0 {
 		refuse("failed", "This line has used up its calls for today. (A limit against surprise bills, set in the phone bridge's config.)")
 		return
 	}
-	if !l.take() {
+	if !l.take(false) {
 		refuse("busy", fmt.Sprintf("%s is in use: it can have %d calls at once.", l.Label, l.MaxCalls))
 		return
 	}
@@ -189,15 +206,20 @@ func (p *phoneCall) dial(c hcp.Call) {
 		refuse("failed", "The phone bridge can't write to its disk.")
 		return
 	}
+	p.paid = &meter{l: l, kind: minuteOut}
+	if !p.paid.next(time.Now()) { // the first minute, before anything can cost
+		refuse("failed", "This line has used up its calls for today. (A limit against surprise bills, set in the phone bridge's config.)")
+		return
+	}
 	leg, err := l.sip.Dial(n)
 	if err != nil {
+		p.paid.stop(time.Now())
 		b.log.Printf("line %s: %v", l.ID, err)
 		refuse("failed", "The line isn't connected to the phone company right now.")
 		return
 	}
 	p.leg, p.codec = leg, audio.PCMU
-	left := time.Duration(60*l.MaxMinutesPerDay-u.Seconds) * time.Second
-	p.deadline = time.Now().Add(min(left, time.Duration(l.MaxCallMinutes)*time.Minute) + time.Minute)
+	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes)*time.Minute + time.Minute)
 	p.add(c)
 	p.run()
 }
@@ -207,15 +229,22 @@ func (l *line) incoming(leg *sipline.Leg) {
 	b := l.b
 	b.work.Add(1)
 	defer b.work.Done()
-	if !l.take() {
-		leg.Reject(486)
-		return
-	}
-	defer l.give()
 	number := leg.Number
 	if number == "" {
 		number = hiddenNumber
 	}
+	switch {
+	case l.room(minuteIn) == 0:
+		leg.Reject(486)
+		l.full("minutes for calls coming in", "max_minutes_in_per_day")
+		l.missed(number)
+		return
+	case !l.take(true):
+		leg.Reject(486)
+		l.missed(number)
+		return
+	}
+	defer l.give()
 	p := l.newCall(number)
 	p.leg, p.codec = leg, leg.Codec()
 	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes) * time.Minute)
@@ -227,7 +256,11 @@ func (l *line) incoming(leg *sipline.Leg) {
 		if number != hiddenNumber && l.texts != nil {
 			b.st.Put("contact/"+number, l.ID)
 		}
-		c, err = b.hcp.StartCall(ctx, conv, l.ID)
+		if c, err = b.hcp.StartCall(ctx, conv, l.ID); b.portalGone(number, err) {
+			if conv, err = b.portal(ctx, number, ""); err == nil {
+				c, err = b.hcp.StartCall(ctx, conv, l.ID)
+			}
+		}
 	}
 	if hcp.IsCode(err, "conflict.call") { // the owner is talking to this very number: busy
 		err = nil
@@ -241,8 +274,8 @@ func (l *line) incoming(leg *sipline.Leg) {
 		c = hcp.Call{} // the server is away: take a message, and deliver it when it's back
 	}
 	p.last = c
-	if c.State == "" || c.State == "ended" { // nobody to ring: the owner is on a call
-		if l.Voicemail.Off {
+	if c.State == "" || c.State == "ended" { // nobody to ring: the owner is on a call, or wants to be asked about strangers first
+		if !p.canRecord() {
 			leg.Reject(486)
 			return
 		}
@@ -260,6 +293,31 @@ func (l *line) incoming(leg *sipline.Leg) {
 	b.mu.Unlock()
 	p.add(c)
 	p.run()
+}
+
+// missed logs a call that can't be taken.
+func (l *line) missed(number string) {
+	l.b.report(func(ctx context.Context) {
+		conv, err := l.b.portal(ctx, number, "")
+		if err == nil {
+			err = l.b.hcp.MissedCall(ctx, conv, l.ID)
+		}
+		if err != nil && !hcp.IsCode(err, "conflict.call") {
+			l.b.log.Printf("line %s: a missed call wasn't logged: %v", l.ID, err)
+		}
+	})
+}
+
+// canRecord: voicemail is on, and has minutes left today.
+func (p *phoneCall) canRecord() bool {
+	if p.l.Voicemail.Off {
+		return false
+	}
+	if p.l.room(minuteVoice) == 0 {
+		p.l.full("minutes for voicemail", "max_voicemail_minutes_per_day")
+		return false
+	}
+	return true
 }
 
 // forget takes a call out of the tables.
@@ -415,6 +473,7 @@ func (p *phoneCall) onLeg(e sipline.Event) {
 	case sipline.Answered:
 		p.ringing = false
 		p.up = time.Now()
+		p.paid.connected(p.up)
 		if !p.leg.Incoming && len(p.calls) > 0 {
 			p.progress(p.calls[0].call.ID, "answered", "")
 		}
@@ -461,7 +520,7 @@ func (p *phoneCall) nobody(c hcp.Call) {
 	case p.vm != nil: // the server restarted while it records: carry on
 	case c.AnsweredAt == nil && c.From != nil && !c.From.Returned, c.Transfer != nil && c.Transfer.State == "sent":
 		p.hangAt = time.Now().Add(5 * time.Second) // it comes back to whoever passed it on
-	case c.AnsweredAt == nil && theirs(c) && p.ownerConv(c.Conv) && !p.l.Voicemail.Off:
+	case c.AnsweredAt == nil && theirs(c) && p.ownerConv(c.Conv) && p.canRecord():
 		p.startVoicemail()
 	case p.leg.Incoming && p.up.IsZero():
 		p.leg.Reject(486)
@@ -522,6 +581,10 @@ func (p *phoneCall) tick() {
 	now := time.Now()
 	p.n += audio.Frame
 	up := !p.up.IsZero()
+	if up && !p.pay(now) || now.After(p.deadline) {
+		p.hangup()
+		return
+	}
 	if p.vm != nil {
 		if up {
 			if b := p.vm.play(); b != nil {
@@ -550,11 +613,39 @@ func (p *phoneCall) tick() {
 		p.emptyAt = now
 	}
 	switch {
-	case !p.emptyAt.IsZero() && now.Sub(p.emptyAt) > abandoned, now.After(p.deadline), !p.hangAt.IsZero() && now.After(p.hangAt):
+	case !p.emptyAt.IsZero() && now.Sub(p.emptyAt) > abandoned, !p.hangAt.IsZero() && now.After(p.hangAt):
 		p.hangup()
 	case !p.vmAt.IsZero() && now.After(p.vmAt):
-		p.startVoicemail()
+		if p.vmAt = (time.Time{}); p.canRecord() {
+			p.startVoicemail()
+		}
 	}
+}
+
+// pay keeps the call within the day's limits.
+func (p *phoneCall) pay(now time.Time) bool {
+	if p.leg.Incoming {
+		kind := minuteIn
+		if p.vm != nil {
+			kind = minuteVoice
+		}
+		if p.paid == nil || p.paid.kind != kind {
+			p.paid.stop(now)
+			p.paid = &meter{l: p.l, kind: kind}
+		}
+	}
+	if p.hung || p.paid.ok(now) {
+		return true
+	}
+	switch p.paid.kind {
+	case minuteOut:
+		p.l.full("minutes for calls", "max_minutes_per_day")
+	case minuteIn:
+		p.l.full("minutes for calls coming in", "max_minutes_in_per_day")
+	default:
+		p.l.full("minutes for voicemail", "max_voicemail_minutes_per_day")
+	}
+	return false
 }
 
 // over: the connection to the phone company has ended.
@@ -583,16 +674,18 @@ func (p *phoneCall) over(e sipline.Event) {
 	if p.vm != nil {
 		p.report(func(context.Context) { b.kickVoicemail() })
 	}
+	now := time.Now()
+	if p.up.IsZero() {
+		p.paid.connected(now) // it never cost anything
+	}
+	p.paid.stop(now)
 	if p.up.IsZero() {
 		return
 	}
-	secs := time.Since(p.up).Seconds()
+	secs := now.Sub(p.up).Seconds()
 	rate := l.Cost.In
 	if !p.leg.Incoming {
 		rate = l.Cost.Out
-		if err := l.spend(use{Seconds: int(math.Ceil(secs))}); err != nil {
-			b.log.Printf("line %s: %v", l.ID, err)
-		}
 	}
 	if rate > 0 && id != "" {
 		amount := math.Round(rate*math.Ceil(secs/60)*1e4) / 1e4

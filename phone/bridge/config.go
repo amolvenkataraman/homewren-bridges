@@ -58,16 +58,18 @@ type LineConfig struct {
 	SIP   SIPConfig  `json:"sip"`
 	Texts TextConfig `json:"texts"`
 
-	MaxCalls           int      `json:"max_calls"`           // at once; 2
-	MaxCallsPerDay     int      `json:"max_calls_per_day"`   // out; 50
-	MaxMinutesPerDay   int      `json:"max_minutes_per_day"` // out; 300
-	MaxTextsPerDay     int      `json:"max_texts_per_day"`   // 200
-	MaxCallMinutes     int      `json:"max_call_minutes"`    // one call; 240
-	AllowPremium       bool     `json:"allow_premium"`       // 900 numbers, satellites, paid ranges abroad
-	AllowInternational bool     `json:"allow_international"` // everywhere but the paid ones
-	AllowPrefixes      []string `json:"allow_prefixes"`      // some countries: ["+44", "+1876"]
-	Cost               *Cost    `json:"cost"`                // default: about what the provider charges
-	Voicemail          VMConfig `json:"voicemail"`
+	MaxCalls                  int      `json:"max_calls"`                     // at once; 3, the last one only for calls out
+	MaxCallsPerDay            int      `json:"max_calls_per_day"`             // out; 50
+	MaxMinutesPerDay          int      `json:"max_minutes_per_day"`           // out; 300
+	MaxMinutesInPerDay        int      `json:"max_minutes_in_per_day"`        // in, voicemail included; 600
+	MaxVoicemailMinutesPerDay int      `json:"max_voicemail_minutes_per_day"` // 60
+	MaxTextsPerDay            int      `json:"max_texts_per_day"`             // 200
+	MaxCallMinutes            int      `json:"max_call_minutes"`              // one call; 240
+	AllowPremium              bool     `json:"allow_premium"`                 // 900 numbers, satellites, paid ranges abroad
+	AllowInternational        bool     `json:"allow_international"`           // everywhere but the paid ones
+	AllowPrefixes             []string `json:"allow_prefixes"`                // some countries: ["+44", "+1876"]
+	Cost                      *Cost    `json:"cost"`                          // default: about what the provider charges
+	Voicemail                 VMConfig `json:"voicemail"`
 }
 
 // SIPConfig says how calls reach the provider. A provider's preset fills in
@@ -266,9 +268,11 @@ func (c *Config) check() error {
 		if !ok {
 			return fmt.Errorf("line %s: provider is telnyx, twilio, twilio-trunk, voipms or sip", l.ID)
 		}
-		orInt(&l.MaxCalls, 2)
+		orInt(&l.MaxCalls, 3)
 		orInt(&l.MaxCallsPerDay, 50)
 		orInt(&l.MaxMinutesPerDay, 300)
+		orInt(&l.MaxMinutesInPerDay, 600)
+		orInt(&l.MaxVoicemailMinutesPerDay, 60)
 		orInt(&l.MaxTextsPerDay, 200)
 		orInt(&l.MaxCallMinutes, 240)
 		orDur(&l.Voicemail.After, 25*time.Second)

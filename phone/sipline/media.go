@@ -23,6 +23,8 @@ import (
 // provider's audio really comes from, if that is an address of the
 // provider's.
 type media struct {
+	begun   time.Time
+	hold    bool // they said they won't listen, or won't talk
 	conn    *net.UDPConn
 	allowed func(netip.Addr) bool
 
@@ -60,7 +62,7 @@ func newMedia(lo, hi int, allowed func(netip.Addr) bool, onRTP func(*rtp.Packet)
 	if err != nil {
 		return nil, err
 	}
-	m := &media{conn: conn, allowed: allowed, onRTP: onRTP, out: audio.NewStream(), closed: make(chan struct{})}
+	m := &media{begun: time.Now(), conn: conn, allowed: allowed, onRTP: onRTP, out: audio.NewStream(), closed: make(chan struct{})}
 	go m.read()
 	return m, nil
 }
@@ -82,7 +84,8 @@ func (m *media) start(d *sdp, ours []byte) error {
 			m.enc = c
 		}
 		if string(m.theirs) != string(d.key) {
-			c, err := srtp.CreateContext(d.key[:16], d.key[16:], srtp.ProtectionProfileAes128CmHmacSha1_80)
+			// A packet is played once: a copy sent again later is dropped.
+			c, err := srtp.CreateContext(d.key[:16], d.key[16:], srtp.ProtectionProfileAes128CmHmacSha1_80, srtp.SRTPReplayProtection(1024))
 			if err != nil {
 				return err
 			}
@@ -92,6 +95,10 @@ func (m *media) start(d *sdp, ours []byte) error {
 	m.secure = d.secure
 	// A new address in a re-INVITE: go there at once. Behind a router its
 	// audio can't reach us until we have sent there.
+	m.hold = d.dir == "sendonly" || d.dir == "inactive"
+	if d.addr.Addr().IsUnspecified() {
+		return nil // on hold: nowhere to send
+	}
 	if !m.latched || d.addr != m.said {
 		m.remote, m.latched = d.addr, false
 	}
@@ -228,7 +235,10 @@ func (m *media) quiet() time.Duration {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.heardAt.IsZero() {
-		return 0
+		return time.Since(m.begun)
 	}
 	return time.Since(m.heardAt)
 }
+
+// held: the provider has put us on hold.
+func (m *media) held() bool { m.mu.Lock(); defer m.mu.Unlock(); return m.hold }

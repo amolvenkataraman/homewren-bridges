@@ -54,6 +54,9 @@ type Provider struct {
 	Transport      string // tls or udp
 	MinExpires     int    // refuse shorter registrations with 423
 	Roots          *x509.CertPool
+	Session        int  // session timers of this many seconds; 0: the provider has none
+	MinSE          int  // refuse shorter ones with 422
+	NoUpdate       bool // refresh by re-INVITE only
 	NAT            *NAT // nil: no router in between
 
 	ua   *sipgo.UserAgent
@@ -94,6 +97,7 @@ func New(transport string, nat *NAT) (*Provider, error) {
 		}
 	})
 	p.srv.OnBye(p.onBye)
+	p.srv.OnUpdate(p.onRefresh)
 	var opts []sipgo.ClientOption
 	if transport == "udp" {
 		c, err := net.ListenPacket("udp4", Host+":0")
@@ -271,7 +275,9 @@ func (p *Provider) onRegister(r *sip.Request, tx sip.ServerTransaction) {
 }
 
 func (p *Provider) onBye(r *sip.Request, tx sip.ServerTransaction) {
-	p.count(r)
+	if p.count(r) {
+		return
+	}
 	if d, ok := p.dialog(r).(interface {
 		ReadBye(*sip.Request, sip.ServerTransaction) error
 	}); ok && d.ReadBye(r, tx) == nil {
@@ -287,7 +293,21 @@ func (p *Provider) dialog(r *sip.Request) any {
 
 // onInvite is the bridge calling a number.
 func (p *Provider) onInvite(r *sip.Request, tx sip.ServerTransaction) {
+	if r.To().Params.Has("tag") {
+		p.onRefresh(r, tx)
+		return
+	}
 	if p.count(r) || !p.authed(r, tx, 407) {
+		return
+	}
+	asked := 0
+	if h := r.GetHeader("Session-Expires"); h != nil {
+		asked, _ = strconv.Atoi(strings.Split(h.Value(), ";")[0])
+	}
+	if p.MinSE > 0 && asked < p.MinSE {
+		res := sip.NewResponseFromRequest(r, 422, "Session Interval Too Small", nil)
+		res.AppendHeader(sip.NewHeader("Min-SE", strconv.Itoa(p.MinSE)))
+		tx.Respond(res)
 		return
 	}
 	num := r.Recipient.User
@@ -334,9 +354,57 @@ func (p *Provider) onInvite(r *sip.Request, tx sip.ServerTransaction) {
 	}
 	c.talk()
 	c.setUp()
-	if err := d.Respond(200, "OK", c.sdp(), sip.NewHeader("Content-Type", "application/sdp")); err != nil {
+	hs := []sip.Header{sip.NewHeader("Content-Type", "application/sdp")}
+	if p.Session > 0 && asked > 0 {
+		hs = append(hs, sip.NewHeader("Require", "timer"), sip.NewHeader("Session-Expires", fmt.Sprintf("%d;refresher=uac", p.Session)))
+		if !p.NoUpdate {
+			hs = append(hs, sip.NewHeader("Allow", "INVITE, ACK, BYE, CANCEL, UPDATE"))
+		}
+		c.renew()
+	}
+	if err := d.Respond(200, "OK", c.sdp(), hs...); err != nil {
 		c.over()
 	}
+}
+
+// onRefresh is the bridge saying that a call is still on.
+func (p *Provider) onRefresh(r *sip.Request, tx sip.ServerTransaction) {
+	if p.count(r) {
+		return
+	}
+	for _, c := range p.all() {
+		if c.srv != nil && c.srv.InviteRequest.CallID().Value() == r.CallID().Value() && c.Up() {
+			var body []byte
+			if r.IsInvite() {
+				body = c.sdp()
+			}
+			res := sip.NewResponseFromRequest(r, 200, "OK", body)
+			if body != nil {
+				res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+			}
+			res.AppendHeader(sip.NewHeader("Session-Expires", fmt.Sprintf("%d;refresher=uac", p.Session)))
+			tx.Respond(res)
+			c.renew()
+			return
+		}
+	}
+	tx.Respond(sip.NewResponseFromRequest(r, 481, "Call/Transaction Does Not Exist", nil))
+}
+
+func (p *Provider) all() []*Call {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return append([]*Call(nil), p.Calls...)
+}
+
+// renew starts the session timer afresh: without another the call ends.
+func (c *Call) renew() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.expiry != nil {
+		c.expiry.Stop()
+	}
+	c.expiry = time.AfterFunc(time.Duration(c.p.Session)*time.Second, c.over)
 }
 
 // Call rings the registered line from a number, as an outside caller. It
@@ -364,6 +432,10 @@ func (p *Provider) Call(from, to string, ph Phone) (*Call, error) {
 	r.AppendHeader(fh)
 	r.AppendHeader(&sip.ToHeader{Address: sip.Uri{Scheme: "sip", User: to, Host: "fakeco"}, Params: sip.NewParams()})
 	r.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
+	if p.Session > 0 {
+		r.AppendHeader(sip.NewHeader("Supported", "timer"))
+		r.AppendHeader(sip.NewHeader("Session-Expires", strconv.Itoa(p.Session)))
+	}
 	r.SetBody(c.sdp())
 	ctx, cancel := context.WithCancel(p.ctx)
 	c.cancel = cancel
@@ -395,6 +467,11 @@ func (p *Provider) Call(from, to string, ph Phone) (*Call, error) {
 			c.over()
 			return
 		}
+		if h := d.InviteResponse.GetHeader("Session-Expires"); h != nil {
+			c.mu.Lock()
+			c.Timer = h.Value()
+			c.mu.Unlock()
+		}
 		d.Ack(ctx)
 		c.setUp()
 		c.talk()
@@ -423,13 +500,17 @@ type Call struct {
 	once    sync.Once
 
 	mu        sync.Mutex
-	Code      int  // how it was refused
-	Cancelled bool // the bridge gave up before we answered
+	expiry    *time.Timer
+	Timer     string // the session timer the bridge agreed to
+	Code      int    // how it was refused
+	Cancelled bool   // the bridge gave up before we answered
 	up, ended bool
 	talking   bool
 	muted     bool
 	enc, dec  *srtp.Context
 	remote    net.Addr
+	dir       string
+	theirDir  string
 	heard     []int16
 	expectSeq uint16
 	Lost      int
@@ -510,13 +591,20 @@ func (c *Call) sdp() []byte {
 	if c.ph.Codec == audio.PCMA {
 		pts = "8 101"
 	}
+	c.mu.Lock()
+	dir := c.dir
+	c.mu.Unlock()
+	if dir == "" {
+		dir = "sendrecv"
+	}
 	host, port, _ := net.SplitHostPort(c.conn.LocalAddr().String())
-	return []byte(fmt.Sprintf("v=0\r\no=fakeco 1 %d IN IP4 %s\r\ns=fakeco\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %s %s %s\r\n%sa=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\n",
-		c.version, host, host, port, profile, pts, crypto))
+	return []byte(fmt.Sprintf("v=0\r\no=fakeco 1 %d IN IP4 %s\r\ns=fakeco\r\nc=IN IP4 %s\r\nt=0 0\r\nm=audio %s %s %s\r\n%sa=rtpmap:0 PCMU/8000\r\na=rtpmap:101 telephone-event/8000\r\na=ptime:20\r\na=%s\r\n",
+		c.version, host, host, port, profile, pts, crypto, dir))
 }
 
 var (
 	mRE   = regexp.MustCompile(`m=audio (\d+) (RTP/S?AVP) ([\d ]+)`)
+	dirRE = regexp.MustCompile(`(sendrecv|sendonly|recvonly|inactive)`)
 	cRE   = regexp.MustCompile(`c=IN IP4 (\S+)`)
 	keyRE = regexp.MustCompile(`a=crypto:\d+ AES_CM_128_HMAC_SHA1_80 inline:([A-Za-z0-9+/=]+)`)
 )
@@ -609,6 +697,19 @@ func (c *Call) Press(k rune) { c.mu.Lock(); c.dtmf = append(c.dtmf, k); c.mu.Unl
 // Mute stops sending packets altogether.
 func (c *Call) Mute(on bool) { c.mu.Lock(); c.muted = on; c.mu.Unlock() }
 
+// Hold re-INVITEs with a direction, and returns the answer's.
+func (c *Call) Hold(dir string) (string, error) {
+	c.mu.Lock()
+	c.dir = dir
+	c.mu.Unlock()
+	if err := c.Refresh(false); err != nil {
+		return "", err
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.theirDir, nil
+}
+
 // Refresh re-INVITEs, as providers do to check a long call is alive. move
 // also moves the audio to a new port.
 func (c *Call) Refresh(move bool) error {
@@ -649,6 +750,9 @@ func (c *Call) Refresh(move bool) error {
 	if res.StatusCode != 200 {
 		return fmt.Errorf("re-INVITE: %d", res.StatusCode)
 	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.theirDir = dirRE.FindString(string(res.Body()))
 	return nil
 }
 
