@@ -57,3 +57,21 @@ func TestClockSetBack(t *testing.T) {
 		t.Error("a new budget")
 	}
 }
+
+// The first missed call is logged at once, the ones after it together.
+func TestMissedDue(t *testing.T) {
+	now := time.Now()
+	for i, x := range []struct {
+		m   missedCalls
+		due bool
+	}{
+		{missedCalls{New: 1}, true},
+		{missedCalls{New: 5, Logged: now.Add(-missedEvery / 2)}, false},
+		{missedCalls{New: 5, Logged: now.Add(-missedEvery)}, true},
+		{missedCalls{Logged: now.Add(-2 * missedEvery)}, false},
+	} {
+		if x.m.due(now, missedEvery) != x.due {
+			t.Error(i)
+		}
+	}
+}

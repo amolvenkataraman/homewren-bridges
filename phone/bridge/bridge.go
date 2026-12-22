@@ -33,7 +33,10 @@ const Net = "tel"
 
 // Bridge is one running bridge.
 type Bridge struct {
-	ready   chan struct{}         // closes when hcpd knows the bridge
+	ready   chan struct{} // closes when hcpd knows the bridge
+	ringing atomic.Int32  // calls about to ring
+	missMu  sync.Mutex
+	misses  chan struct{}         // a missed call is to be logged
 	refused atomic.Pointer[error] // why it doesn't want it
 	cfg     Config
 	hcp     *hcp.Client
@@ -78,7 +81,7 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	b := &Bridge{ready: make(chan struct{}), cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
+	b := &Bridge{ready: make(chan struct{}), misses: make(chan struct{}, 1), cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
 		spool: filepath.Join(cfg.StateDir, "voicemail"), calls: map[string]*phoneCall{}, recent: map[string]hcp.Call{}, files: map[string]published{}, kick: make(chan struct{}, 1), notes: make(chan struct{}, 1), dialled: map[string]time.Time{}}
 	if b.wsHTTP == nil {
 		b.wsHTTP = hcp.NewHTTPClient()
@@ -208,6 +211,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		}
 		spawn(b.voicemailLoop)
 		spawn(b.noteLoop)
+		spawn(b.missedLoop)
 		spawn(b.webhooks)
 		spawn(b.follow)
 		return nil

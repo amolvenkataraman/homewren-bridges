@@ -250,6 +250,9 @@ func (l *line) incoming(leg *sipline.Leg) {
 	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes) * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
+	b.ringing.Add(1) // missed calls wait to be logged
+	over := sync.OnceFunc(func() { b.ringing.Add(-1) })
+	defer over()
 	var c hcp.Call
 	var conv string
 	err := b.met(ctx)
@@ -266,6 +269,7 @@ func (l *line) incoming(leg *sipline.Leg) {
 			}
 		}
 	}
+	over()
 	if hcp.IsCode(err, "conflict.call") { // the owner is talking to this very number: busy
 		err = nil
 	}
@@ -297,23 +301,6 @@ func (l *line) incoming(leg *sipline.Leg) {
 	b.mu.Unlock()
 	p.add(c)
 	p.run()
-}
-
-// missed logs a call that can't be taken.
-func (l *line) missed(number string) {
-	l.b.report(func(ctx context.Context) {
-		var conv string
-		err := l.b.met(ctx)
-		if err == nil {
-			conv, err = l.b.portal(ctx, number, "")
-		}
-		if err == nil {
-			err = l.b.hcp.MissedCall(ctx, conv, l.ID)
-		}
-		if err != nil && !hcp.IsCode(err, "conflict.call") {
-			l.b.log.Printf("line %s: a missed call wasn't logged: %v", l.ID, err)
-		}
-	})
 }
 
 // canRecord: voicemail is on, and has minutes left today.
