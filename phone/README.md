@@ -362,6 +362,10 @@ short tones (1400 Hz) when it starts and one every 15 seconds, in place of the
 voice for a moment. The server starts to record only after the bridge has
 played the first tones, and stops when the call is transferred. In many places
 the law wants more than a tone: say that you're recording as well.
+The bridge can confirm that the tone was sent, not that the person heard it. And
+anyone in a call can record it on their own phone, which no server can see. If
+the admin leaves recording to "only the person who started the call", you can
+still record an incoming call you answered.
 
 ## Texts
 
