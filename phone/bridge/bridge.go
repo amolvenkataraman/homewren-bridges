@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+
+// Package bridge gives one HCP person real phone numbers (spec §10, §10.11):
+// calls over SIP and texts through the provider's web API, as net "tel".
+// Everything works by connecting out: nothing has to be reachable from the
+// internet.
+package bridge
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"hcp-bridges/phone/hcp"
+	"hcp-bridges/phone/numbers"
+	"hcp-bridges/phone/sipline"
+	"hcp-bridges/phone/state"
+	"hcp-bridges/phone/texts"
+)
+
+// Net is the bridge's network name: addresses are tel/+14155550123.
+const Net = "tel"
+
+// Bridge is one running bridge.
+type Bridge struct {
+	cfg    Config
+	hcp    *hcp.Client
+	wsHTTP *http.Client
+	st     *state.Store
+	log    *log.Logger
+	self   hcp.Bridge
+	lines  []*line
+	spool  string
+
+	mu     sync.Mutex
+	calls  map[string]*phoneCall // by HCP call id
+	recent map[string]hcp.Call   // the latest news of calls we don't know (yet)
+	files  map[string]published
+
+	work sync.WaitGroup // calls, and what they still have to report
+	kick chan struct{}  // voicemail is waiting
+}
+
+// line is one phone number at work.
+type line struct {
+	LineConfig
+	b     *Bridge
+	sip   *sipline.Line
+	texts texts.Provider
+	poll  chan struct{} // ask for texts now
+	out   chan struct{} // a text is waiting to be sent
+	recv  sync.Mutex    // one batch of received texts at a time
+
+	mu    sync.Mutex
+	calls int
+	bad   string // why texts don't work
+}
+
+// New prepares a bridge; Run starts it.
+func New(cfg Config, logger *log.Logger) (*Bridge, error) {
+	if err := cfg.check(); err != nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = log.Default()
+	}
+	b := &Bridge{cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
+		spool: filepath.Join(cfg.StateDir, "voicemail"), calls: map[string]*phoneCall{}, recent: map[string]hcp.Call{}, files: map[string]published{}, kick: make(chan struct{}, 1)}
+	if b.wsHTTP == nil {
+		b.wsHTTP = hcp.NewHTTPClient()
+	}
+	for _, lc := range cfg.Lines {
+		l := &line{LineConfig: lc, b: b, poll: make(chan struct{}, 1), out: make(chan struct{}, 1)}
+		if !lc.SIP.Off {
+			if err := l.setUpCalls(); err != nil {
+				return nil, err
+			}
+		}
+		if !lc.Texts.Off {
+			var err error
+			if l.texts, err = b.cfg.provider(&lc); err != nil {
+				return nil, err
+			}
+		}
+		b.lines = append(b.lines, l)
+	}
+	if err := os.MkdirAll(b.spool, 0o700); err != nil {
+		return nil, err
+	}
+	var err error
+	b.st, err = state.Open(filepath.Join(cfg.StateDir, "state.jsonl"))
+	return b, err
+}
+
+func (l *line) setUpCalls() error {
+	log := l.b.log
+	sc, err := l.LineConfig.sip()
+	if err != nil {
+		return err
+	}
+	if l.b.cfg.Fast {
+		sc.Keepalive = 500 * time.Millisecond
+	}
+	if sc.Plaintext {
+		log.Printf("WARNING: line %s allows UNENCRYPTED calls: anyone between this server and the phone company can listen. Remove sip.allow_unencrypted once the provider's encryption is on.", l.ID)
+	}
+	if sc.Transport == "udp" || sc.Transport == "tcp" {
+		log.Printf("WARNING: line %s signals over %s: who you call, and the keys of encrypted calls, can be read on the way. Use tls.", l.ID, sc.Transport)
+	}
+	if l.sip, err = sipline.New(sc, log); err != nil {
+		return err
+	}
+	l.sip.OnCall = l.incoming
+	if _, err := l.greeting(); err != nil {
+		return fmt.Errorf("line %s: voicemail greeting: %w", l.ID, err)
+	}
+	if !l.Voicemail.Off && l.Voicemail.Greeting == "" {
+		log.Printf("line %s: voicemail plays the bundled tones, which don't say that a message is being recorded. Set voicemail.greeting to a recording that does.", l.ID)
+	}
+	return nil
+}
+
+// Run bridges until ctx ends or the server refuses the bridge. While hcpd
+// isn't up it waits for it. A Bridge runs once.
+func (b *Bridge) Run(ctx context.Context) error {
+	defer b.st.Close()
+	for wait := b.short(time.Second); ; wait = min(2*wait, time.Minute) {
+		err := b.hello(ctx)
+		if err == nil {
+			break
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !hcp.Transient(err) {
+			return err
+		}
+		b.log.Printf("waiting for hcpd: %v", err)
+		if sleepCtx(ctx, wait) != nil {
+			return ctx.Err()
+		}
+	}
+	b.savePartial()
+	ctx, cancel := context.WithCancel(ctx)
+	defer b.work.Wait()
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	defer cancel()
+	errs := make(chan error, 1)
+	spawn := func(f func(context.Context) error) {
+		wg.Go(func() {
+			if err := f(ctx); err != nil && ctx.Err() == nil {
+				select {
+				case errs <- err:
+				default:
+				}
+			}
+		})
+	}
+	for _, l := range b.lines {
+		if l.sip != nil {
+			spawn(l.sip.Run)
+		}
+		if l.texts != nil {
+			spawn(l.pollLoop)
+			spawn(l.sendLoop)
+		}
+	}
+	spawn(b.voicemailLoop)
+	spawn(b.webhooks)
+	spawn(b.follow)
+	select {
+	case err := <-errs:
+		return err
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// short makes waits quick in tests.
+func (b *Bridge) short(d time.Duration) time.Duration {
+	if b.cfg.Fast {
+		return d / 10
+	}
+	return d
+}
+
+func (b *Bridge) features() []string {
+	f := []string{}
+	calls, txt := false, false
+	for _, l := range b.lines {
+		calls, txt = calls || l.sip != nil, txt || l.texts != nil
+	}
+	if calls {
+		f = append(f, "calls")
+	}
+	if txt || calls { // voicemail is a file
+		f = append(f, "files")
+	}
+	return f
+}
+
+// hello checks the bridge's registration, declares its lines, ends calls a
+// crash left behind and, the first time, starts the event cursor at now.
+func (b *Bridge) hello(ctx context.Context) error {
+	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
+		return fmt.Errorf("hcp: %w", err)
+	}
+	if b.self.Net != Net {
+		return fmt.Errorf("this HCP bridge is registered for %q, not %q", b.self.Net, Net)
+	}
+	if b.self.Owner == "" {
+		return errors.New("this HCP bridge has no owner yet: an admin must name one")
+	}
+	lines := []map[string]string{}
+	for _, l := range b.lines {
+		if l.sip != nil {
+			lines = append(lines, map[string]string{"id": l.ID, "label": l.Label})
+		}
+	}
+	if err := b.hcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": b.features(), "relays_household": false, "lines": lines}, &b.self); err != nil {
+		return fmt.Errorf("hcp: declaring the lines: %w", err)
+	}
+	var old []hcp.Call
+	if err := b.hcp.Do(ctx, "GET", "/bridge/calls", "", nil, &old); err != nil {
+		if !hcp.IsCode(err, "forbidden") {
+			return fmt.Errorf("hcp: %w", err)
+		}
+		b.log.Printf("hcpd: calls aren't allowed for this bridge yet: an admin turns them on under Admin › Bridges")
+	}
+	for _, c := range old {
+		b.hcp.EndCall(ctx, c.ID)
+	}
+	var cur int64
+	if b.st.Get("cursor", &cur) {
+		return nil
+	}
+	var s struct {
+		Seq int64 `json:"seq"`
+	}
+	if err := b.hcp.Do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
+		return fmt.Errorf("hcp: %w", err)
+	}
+	return b.st.Put("cursor", s.Seq)
+}
+
+// follow reads the HCP event feed. Nothing in it waits for a provider:
+// calls run on their own, and texts are written down before the cursor
+// moves on and sent by the line's sendLoop.
+func (b *Bridge) follow(ctx context.Context) error {
+	var after int64
+	b.st.Get("cursor", &after)
+	for {
+		next, evs, err := b.hcp.Events(ctx, after, 30)
+		if err != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var he *hcp.Error
+			if errors.As(err, &he) && he.Status == 401 {
+				return fmt.Errorf("hcp refused the bridge token: %w", err)
+			}
+			b.log.Printf("hcp events: %v", err)
+			if sleepCtx(ctx, b.short(3*time.Second)) != nil {
+				return ctx.Err()
+			}
+			continue
+		}
+		for _, ev := range evs {
+			for wait := b.short(time.Second); ; wait = min(2*wait, 30*time.Second) {
+				err := b.onEvent(ctx, ev)
+				if err == nil {
+					break
+				}
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				b.log.Printf("hcp %s %d: %v", ev.Type, ev.Seq, err)
+				if !hcp.Transient(err) {
+					break
+				}
+				if sleepCtx(ctx, wait) != nil {
+					return ctx.Err()
+				}
+			}
+		}
+		if next > after {
+			after = next
+			if err := b.st.Put("cursor", after); err != nil {
+				return err
+			}
+		}
+	}
+}
+
+func (b *Bridge) onEvent(ctx context.Context, ev hcp.Event) error {
+	switch ev.Type {
+	case "call.started", "call.updated", "call.ended":
+		var c hcp.Call
+		if err := json.Unmarshal(ev.Data, &c); err != nil {
+			return err
+		}
+		b.onCall(c)
+	case "bridge.open":
+		var o hcp.Open
+		if err := json.Unmarshal(ev.Data, &o); err != nil {
+			return err
+		}
+		b.work.Go(func() { b.onOpen(ctx, o) })
+	case "msg.new":
+		var m hcp.Message
+		if err := json.Unmarshal(ev.Data, &m); err != nil {
+			return err
+		}
+		if m.Deleted || strings.HasPrefix(m.Type, "hcp.") || m.Origin != nil || !b.owner(m.From.Addr) {
+			return nil
+		}
+		var number string
+		if b.st.Get("conv/"+m.Conv, &number) {
+			return b.queueText(number, &m)
+		}
+		return b.command(ctx, &m)
+	}
+	return nil
+}
+
+func (b *Bridge) owner(a string) bool { return a != "" && strings.EqualFold(a, b.self.Owner) }
+
+func (b *Bridge) line(id string) *line {
+	for _, l := range b.lines {
+		if l.ID == id {
+			return l
+		}
+	}
+	return nil
+}
+
+// hiddenNumber stands for callers who hide theirs.
+const hiddenNumber = "hidden"
+
+func addrOf(number string) string { return Net + "/" + number }
+
+func numberOf(addr string) string { return strings.TrimPrefix(addr, Net+"/") }
+
+// person makes sure a number is a bridged user. Their profile holds only
+// the number: it is shared by everyone in the household (§10.11).
+func (b *Bridge) person(ctx context.Context, number string) error {
+	key := "user/" + number
+	if b.st.Get(key, new(bool)) {
+		return nil
+	}
+	name := numbers.Format(number)
+	if number == hiddenNumber {
+		name = "Hidden number"
+	}
+	if err := b.hcp.Do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addrOf(number)), "", map[string]any{"display_name": name, "remote": name, "remote_id": number}, nil); err != nil {
+		return err
+	}
+	return b.st.Put(key, true)
+}
+
+// portal finds or makes the owner's chat with a number. open is the
+// request it answers, if any.
+func (b *Bridge) portal(ctx context.Context, number, open string) (string, error) {
+	var conv string
+	if b.st.Get("portal/"+number, &conv) {
+		return conv, nil
+	}
+	if err := b.person(ctx, number); err != nil {
+		return "", err
+	}
+	in := map[string]any{"type": "direct", "members": []string{addrOf(number)}, "remote_id": number}
+	if open != "" {
+		in["open"] = open
+	}
+	var c hcp.Conversation
+	err := b.hcp.Do(ctx, "POST", "/bridge/conversations", "", in, &c)
+	if hcp.IsCode(err, "reach.denied") && open == "" {
+		in["invited_by"] = addrOf(number) // the owner wants to be asked about strangers
+		err = b.hcp.Do(ctx, "POST", "/bridge/conversations", "", in, &c)
+	}
+	if err != nil {
+		return "", err
+	}
+	if err := b.st.Put("conv/"+c.ID, number); err != nil {
+		return "", err
+	}
+	return c.ID, b.st.Put("portal/"+number, c.ID)
+}
+
+// onOpen answers someone who typed tel/<number> in New chat.
+func (b *Bridge) onOpen(ctx context.Context, o hcp.Open) {
+	if time.Now().After(o.ExpiresAt) {
+		return
+	}
+	conv, addr, oe := "", "", (*hcp.OpenError)(nil)
+	n, err := numbers.ParseSender(o.Target)
+	switch {
+	case errors.Is(err, numbers.ErrEmergency):
+		oe = &hcp.OpenError{Code: "bridge.not_allowed", Message: err.Error()}
+	case err != nil:
+		oe = &hcp.OpenError{Code: "bad_request", Message: err.Error()}
+	case o.Shared && numbers.Short(n):
+		oe = &hcp.OpenError{Code: "bridge.not_allowed", Message: "Short numbers only take texts, and you can only call from this line."}
+	case o.Shared:
+		if err = b.person(ctx, n); err == nil {
+			addr = addrOf(n)
+		}
+	default:
+		conv, err = b.portal(ctx, n, o.ID)
+	}
+	if err != nil && oe == nil {
+		b.log.Printf("opening a chat: %v", err)
+		oe = &hcp.OpenError{Code: "bridge.unreachable", Message: "The phone bridge couldn't open that chat. Try again."}
+	}
+	if err := b.hcp.AnswerOpen(ctx, o.ID, conv, addr, oe); err != nil {
+		b.log.Printf("answering %s: %v", o.ID, err)
+	}
+}
+
+const help = `Phone bridge commands:
+status: are the lines working?
+use <line> for <number>: answer someone's texts from this line
+greeting <line>: with a WAV file attached (16-bit, mono, 8000 Hz), the voicemail greeting. Say in it that a message is being recorded. Without a file: back to the one before`
+
+// command answers the owner in their chat with the bridge.
+func (b *Bridge) command(ctx context.Context, m *hcp.Message) error {
+	var c hcp.Conversation
+	if err := b.hcp.Do(ctx, "GET", "/conversations/"+url.PathEscape(m.Conv), "", nil, &c); err != nil {
+		return err
+	}
+	if c.Type != "direct" || !c.Has(b.self.User) {
+		return nil
+	}
+	b.st.Put("home", m.Conv)
+	a := strings.Fields(strings.ToLower(m.Text()))
+	reply := help
+	switch {
+	case len(a) == 1 && a[0] == "status":
+		reply = b.status()
+	case len(a) >= 4 && a[0] == "use" && a[2] == "for":
+		n, err := numbers.ParseSender(strings.Join(a[3:], ""))
+		l := b.line(a[1])
+		switch {
+		case err != nil:
+			reply = err.Error()
+		case l == nil || l.texts == nil:
+			reply = "There is no line " + a[1] + " that takes texts."
+		default:
+			if err := b.st.Put("contact/"+n, l.ID); err != nil {
+				return err
+			}
+			reply = "Texts to " + numbers.Format(n) + " go out from " + l.Label + " now."
+		}
+	case len(a) == 2 && a[0] == "greeting":
+		l := b.line(a[1])
+		if l == nil || l.sip == nil {
+			reply = "There is no line " + a[1] + " that takes calls."
+			break
+		}
+		if len(m.Files) == 0 {
+			os.Remove(l.greetingFile())
+			reply = "Voicemail on " + l.Label + " plays the greeting from the config file again, or the tones."
+			break
+		}
+		wav, _, err := b.hcp.Download(ctx, m.Files[0].URL, 5<<20)
+		if hcp.Transient(err) {
+			return err
+		}
+		if err == nil {
+			err = l.setGreeting(wav)
+		}
+		if err != nil {
+			reply = "That can't be the greeting: " + err.Error()
+			break
+		}
+		reply = "That is the voicemail greeting on " + l.Label + " now."
+	}
+	return b.say(ctx, m.Conv, "reply:"+m.ID, reply)
+}
+
+// say writes to the owner as the bridge.
+func (b *Bridge) say(ctx context.Context, conv, txn, text string) error {
+	return b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", "", hcp.SendInput{Txn: txn, Type: "msg.text", Body: &hcp.Body{Text: text}}, nil)
+}
+
+// tell writes to the owner in their chat with the bridge, making it if
+// needed.
+func (b *Bridge) tell(ctx context.Context, txn, text string) error {
+	var conv string
+	if !b.st.Get("home", &conv) {
+		var c hcp.Conversation
+		if err := b.hcp.Do(ctx, "POST", "/conversations", "", map[string]any{"type": "direct", "members": []string{b.self.Owner}}, &c); err != nil {
+			return err
+		}
+		conv = c.ID
+		b.st.Put("home", conv)
+	}
+	return b.say(ctx, conv, txn, text)
+}
+
+func (b *Bridge) status() string {
+	var out []string
+	for _, l := range b.lines {
+		s := l.Label + ": "
+		if l.sip == nil {
+			s += "no calls"
+		} else if ok, why := l.sip.Status(); ok {
+			s += "calls work"
+		} else {
+			s += "calls don't work (" + why + ")"
+		}
+		if l.texts == nil {
+			s += ", no texts"
+		} else if bad := l.textsBad(); bad == "" {
+			s += ", texts work"
+		} else {
+			s += ", texts don't work (" + bad + ")"
+		}
+		u := l.used()
+		out = append(out, fmt.Sprintf("%s. Today: %d of %d calls, %d of %d minutes, %d of %d texts.", s, u.Calls, l.MaxCallsPerDay, (u.Seconds+59)/60, l.MaxMinutesPerDay, u.Texts, l.MaxTextsPerDay))
+	}
+	return strings.Join(out, "\n")
+}
+
+// use is what a line has spent in a day (UTC).
+type use struct {
+	Calls   int `json:"calls"`
+	Seconds int `json:"seconds"`
+	Texts   int `json:"texts"`
+}
+
+func (l *line) useKey(daysAgo int) string {
+	return "use/" + l.ID + "/" + time.Now().UTC().AddDate(0, 0, -daysAgo).Format("2006-01-02")
+}
+
+func (l *line) used() use {
+	var u use
+	l.b.st.Get(l.useKey(0), &u)
+	return u
+}
+
+func (l *line) spend(add use) error {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	u := l.used()
+	u.Calls, u.Seconds, u.Texts = u.Calls+add.Calls, u.Seconds+add.Seconds, u.Texts+add.Texts
+	for _, k := range l.b.st.Keys("use/" + l.ID + "/") {
+		if k < l.useKey(7) {
+			l.b.st.Delete(k)
+		}
+	}
+	return l.b.st.Put(l.useKey(0), u)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) error {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
