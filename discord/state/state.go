@@ -14,6 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"path/filepath"
 	"slices"
@@ -104,6 +105,10 @@ type Store struct {
 	snapSize int64    // the snapshot's length when last written
 	lock     *os.File // path + ".lock", flocked while the store is open
 	closed   bool
+	// behind: a write failed, so the journal may end in part of a line and
+	// lacks a change memory has. The next change writes a whole snapshot
+	// instead of adding to it.
+	behind bool
 }
 
 // ErrLocked means another process (or another Store in this one) has the
@@ -192,7 +197,9 @@ func open(path string) (*Store, error) {
 }
 
 // replay applies the journal's changes (a torn last line, from a crash
-// mid-write, is dropped) and opens it for appending.
+// mid-write, is dropped) and opens it for appending. An unreadable line in
+// the middle is skipped: the ones after it still count. The damaged journal
+// is then kept beside the state, and a clean snapshot written.
 func (s *Store) replay() error {
 	jpath := s.path + ".journal"
 	b, err := os.ReadFile(jpath)
@@ -200,7 +207,7 @@ func (s *Store) replay() error {
 		return err
 	}
 	// Only whole lines count: a crash can leave a partial last one.
-	good := 0
+	good, bad := 0, 0
 	for {
 		i := bytes.IndexByte(b[good:], '\n')
 		if i < 0 {
@@ -208,10 +215,18 @@ func (s *Store) replay() error {
 		}
 		var c change
 		if json.Unmarshal(b[good:good+i], &c) != nil {
-			break
+			bad++
+		} else {
+			s.apply(c)
 		}
-		s.apply(c)
 		good += i + 1
+	}
+	if bad > 0 {
+		aside := jpath + ".damaged-" + time.Now().Format("20060102-150405")
+		if err := os.WriteFile(aside, b, 0o600); err != nil {
+			return fmt.Errorf("%s has %d unreadable lines, and a copy couldn't be kept: %w", jpath, bad, err)
+		}
+		log.Printf("state: %s had %d unreadable lines, probably from a full disk; everything else was kept, and the old file is %s", jpath, bad, aside)
 	}
 	j, err := os.OpenFile(jpath, os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
@@ -226,6 +241,9 @@ func (s *Store) replay() error {
 		return err
 	}
 	s.journal, s.jsize = j, int64(good)
+	if bad > 0 {
+		return s.compact()
+	}
 	return nil
 }
 
@@ -313,15 +331,20 @@ func (s *Store) commit(c change) error {
 	if s.journal == nil {
 		return s.save()
 	}
+	if s.behind {
+		return s.compact()
+	}
 	b, err := json.Marshal(c)
 	if err != nil {
 		return err
 	}
 	b = append(b, '\n')
 	if _, err := s.journal.Write(b); err != nil {
+		s.behind = true
 		return err
 	}
 	if err := s.journal.Sync(); err != nil {
+		s.behind = true
 		return err
 	}
 	s.jsize += int64(len(b))
@@ -338,13 +361,14 @@ func (s *Store) compact() error {
 	if err := s.save(); err != nil {
 		return err
 	}
+	s.behind = true // until the journal is empty and at its start
 	if err := s.journal.Truncate(0); err != nil {
 		return err
 	}
 	if _, err := s.journal.Seek(0, 0); err != nil {
 		return err
 	}
-	s.jsize = 0
+	s.jsize, s.behind = 0, false
 	return nil
 }
 
