@@ -33,23 +33,38 @@ func today() string { return time.Now().UTC().Format("2006-01-02") }
 
 func (l *line) useKey(day string) string { return "use/" + l.ID + "/" + day }
 
-// used is what today has cost so far. Days that are yet to come count too:
-// they were written before the clock was set back.
+// used is what today has cost so far.
 func (l *line) used() use {
+	l.budget.Lock()
+	defer l.budget.Unlock()
+	return l.usedNow()
+}
+
+// usedNow is used with l.budget held. Days that are yet to come were written
+// while the clock was ahead: they count today, once, so that setting it
+// back neither gives a new budget nor takes away that of the days to come.
+func (l *line) usedNow() use {
 	var sum use
+	day := l.useKey(today())
+	l.b.st.Get(day, &sum)
 	for _, k := range l.b.st.Keys("use/" + l.ID + "/") {
 		var u use
-		if k >= l.useKey(today()) && l.b.st.Get(k, &u) {
-			sum = sum.plus(u)
+		if k <= day || !l.b.st.Get(k, &u) {
+			continue
+		}
+		sum = sum.plus(u)
+		if err := l.b.st.Put(day, sum); err == nil {
+			l.b.st.Delete(k)
 		}
 	}
 	return sum
 }
 
-// spend counts something against a day.
+// spend counts something against today.
 func (l *line) spend(add use) error {
-	l.mu.Lock()
-	defer l.mu.Unlock()
+	l.budget.Lock()
+	defer l.budget.Unlock()
+	l.usedNow()
 	return l.spendOn(today(), add)
 }
 
@@ -68,8 +83,10 @@ func (l *line) spendOn(day string, add use) error {
 }
 
 // room is how many seconds of a kind are left today.
-func (l *line) room(kind use) int {
-	u, left := l.used(), 1<<30
+func (l *line) room(kind use) int { return l.roomIn(l.used(), kind) }
+
+func (l *line) roomIn(u, kind use) int {
+	left := 1 << 30
 	if kind.Seconds > 0 {
 		left = min(left, 60*l.MaxMinutesPerDay-u.Seconds)
 	}
@@ -101,9 +118,9 @@ type meter struct {
 // next pays for the next minute, or what is left of the day. false: there
 // is nothing left, or it can't be written down.
 func (m *meter) next(now time.Time) bool {
-	m.l.mu.Lock()
-	defer m.l.mu.Unlock()
-	n := min(60, m.l.room(m.kind))
+	m.l.budget.Lock()
+	defer m.l.budget.Unlock()
+	n := min(60, m.l.roomIn(m.l.usedNow(), m.kind))
 	if n <= 0 {
 		return false
 	}
@@ -136,8 +153,8 @@ func (m *meter) stop(now time.Time) {
 	if m == nil || m.day == "" {
 		return
 	}
-	m.l.mu.Lock()
-	defer m.l.mu.Unlock()
+	m.l.budget.Lock()
+	defer m.l.budget.Unlock()
 	if back := min(int(m.until.Sub(now).Seconds()), m.step); back > 0 {
 		m.l.spendOn(m.day, m.kind.times(-back))
 	}

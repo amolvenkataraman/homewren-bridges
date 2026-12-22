@@ -239,15 +239,17 @@ only. It must offer TLS, SRTP (SDES, AES_CM_128_HMAC_SHA1_80) and G.711.
 The bridge counts minutes before they are used and on disk, so calls at the
 same time or a crash can't get past a day's cap. Days are UTC. When a cap is
 reached it writes to you, and callers get a busy signal and show up as missed
-calls. When you hang up while the provider can't be reached, it repeats the
+calls (several from one number within ten minutes as one or two entries). When you hang up while the provider can't be reached, it repeats the
 hangup until the provider confirms it, for a day and over restarts, and tells
-you after two minutes that a call may still be running.
+you after two minutes that a call may still be running. After a crash it does
+the same for the calls it had, whether or not your chat server is up.
 
 **One thing it can't do:** if your home loses its internet or power during a
 call and it *stays* away, nothing at home can end that call. The bridge asks
 the provider for a session timer of three minutes (RFC 4028): a provider that
 takes part ends a call nobody confirms any more. We have not seen any of the
-three do it on a real account. Without it the call ends when the other person
+three do it on a real account. The bridge itself never hangs up because of the
+timer while audio still comes in. Without it the call ends when the other person
 hangs up, or at the provider's own limit. So set these at the provider:
 
 - **A maximum call length.** VoIP.ms: *Account Settings*, "Max. Call Time",
@@ -349,6 +351,8 @@ path), or send it to the bridge in its chat with the text `greeting home`.
 The bridge records only voicemail. A voicemail waits in
 `state_dir` (mode 0600) while your server is down, and is deleted once
 delivered. Messages under a second and a half are dropped.
+One that your server refuses is tried for three days; then its name ends in
+`.refused` and the bridge leaves it alone. It is an ordinary WAV file.
 
 ### Recording a call
 
@@ -367,9 +371,13 @@ the law wants more than a tone: say that you're recording as well.
 - After an outage it brings over what came in the meantime, up to
   `catchup_max_age` (`"72h"`), and says so when there may be more.
 - A text your server won't take (its sender is declined or refused by your
-  contact rules, say) is skipped, and the bridge tells you, for declined
-  senders at most once a day. `refused` lists them; the provider still has the text.
+  contact rules, say) is skipped, and the bridge tells you, at most once a day
+  for each reason. `refused` lists them; the provider still has the text.
   A picture that is too big for your server is left out, and the text says so.
+- If the state file is damaged (`state.jsonl`: a full disk, a power cut), the
+  bridge keeps everything readable, leaves a copy of the file beside it as
+  `state.jsonl.damaged-<date>`, and tells you. The copy holds phone numbers:
+  delete it when you don't need it.
 - Texts from codes, names and e-mail gateways (7726, MYBANK) arrive too, but
   can't be answered.
 - Write to the bridge itself for `status`, `refused`, `use home for +1 415 555 0123`

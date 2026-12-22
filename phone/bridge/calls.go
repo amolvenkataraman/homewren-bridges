@@ -253,8 +253,15 @@ func (l *line) incoming(leg *sipline.Leg) {
 	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes) * time.Minute)
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
-	conv, err := b.portal(ctx, number, "")
+	b.ringing.Add(1) // missed calls wait to be logged
+	over := sync.OnceFunc(func() { b.ringing.Add(-1) })
+	defer over()
 	var c hcp.Call
+	var conv string
+	err := b.met(ctx)
+	if err == nil {
+		conv, err = b.portal(ctx, number, "")
+	}
 	if err == nil {
 		if number != hiddenNumber && l.texts != nil {
 			b.st.Put("contact/"+number, l.ID)
@@ -265,12 +272,13 @@ func (l *line) incoming(leg *sipline.Leg) {
 			}
 		}
 	}
+	over()
 	if hcp.IsCode(err, "conflict.call") { // the owner is talking to this very number: busy
 		err = nil
 	}
 	if err != nil {
 		b.log.Printf("line %s: an incoming call can't ring: %v", l.ID, err)
-		if !hcp.Transient(err) && ctx.Err() == nil || l.Voicemail.Off {
+		if !away(err) && ctx.Err() == nil || l.Voicemail.Off {
 			leg.Reject(480)
 			return
 		}
@@ -296,19 +304,6 @@ func (l *line) incoming(leg *sipline.Leg) {
 	b.mu.Unlock()
 	p.add(c)
 	p.run()
-}
-
-// missed logs a call that can't be taken.
-func (l *line) missed(number string) {
-	l.b.report(func(ctx context.Context) {
-		conv, err := l.b.portal(ctx, number, "")
-		if err == nil {
-			err = l.b.hcp.MissedCall(ctx, conv, l.ID)
-		}
-		if err != nil && !hcp.IsCode(err, "conflict.call") {
-			l.b.log.Printf("line %s: a missed call wasn't logged: %v", l.ID, err)
-		}
-	})
 }
 
 // canRecord: voicemail is on, and has minutes left today.

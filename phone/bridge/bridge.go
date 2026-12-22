@@ -18,6 +18,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"hcp-bridges/phone/hcp"
@@ -32,14 +33,19 @@ const Net = "tel"
 
 // Bridge is one running bridge.
 type Bridge struct {
-	cfg    Config
-	hcp    *hcp.Client
-	wsHTTP *http.Client
-	st     *state.Store
-	log    *log.Logger
-	self   hcp.Bridge
-	lines  []*line
-	spool  string
+	ready   chan struct{} // closes when hcpd knows the bridge
+	ringing atomic.Int32  // calls about to ring
+	missMu  sync.Mutex
+	misses  chan struct{}         // a missed call is to be logged
+	refused atomic.Pointer[error] // why it doesn't want it
+	cfg     Config
+	hcp     *hcp.Client
+	wsHTTP  *http.Client
+	st      *state.Store
+	log     *log.Logger
+	self    hcp.Bridge
+	lines   []*line
+	spool   string
 
 	mu      sync.Mutex
 	calls   map[string]*phoneCall // by HCP call id
@@ -55,12 +61,13 @@ type Bridge struct {
 // line is one phone number at work.
 type line struct {
 	LineConfig
-	b     *Bridge
-	sip   *sipline.Line
-	texts texts.Provider
-	poll  chan struct{} // ask for texts now
-	out   chan struct{} // a text is waiting to be sent
-	recv  sync.Mutex    // one batch of received texts at a time
+	b      *Bridge
+	sip    *sipline.Line
+	texts  texts.Provider
+	poll   chan struct{} // ask for texts now
+	out    chan struct{} // a text is waiting to be sent
+	recv   sync.Mutex    // one batch of received texts at a time
+	budget sync.Mutex    // the use/ entries
 
 	mu    sync.Mutex
 	calls int
@@ -75,7 +82,7 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	if logger == nil {
 		logger = log.Default()
 	}
-	b := &Bridge{cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
+	b := &Bridge{ready: make(chan struct{}), misses: make(chan struct{}, 1), cfg: cfg, log: logger, hcp: &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP}, wsHTTP: cfg.HTTP,
 		spool: filepath.Join(cfg.StateDir, "voicemail"), calls: map[string]*phoneCall{}, recent: map[string]hcp.Call{}, files: map[string]published{}, kick: make(chan struct{}, 1), notes: make(chan struct{}, 1), dialled: map[string]time.Time{}}
 	if b.wsHTTP == nil {
 		b.wsHTTP = hcp.NewHTTPClient()
@@ -100,7 +107,33 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	}
 	var err error
 	b.st, err = state.Open(filepath.Join(cfg.StateDir, "state.jsonl"))
-	return b, err
+	if err != nil {
+		return nil, err
+	}
+	b.tellDamage(b.st.Damage())
+	return b, nil
+}
+
+// tellDamage says what the state file has lost. A call among it can't be
+// ended by the bridge any more: the owner has to look.
+func (b *Bridge) tellDamage(lost []string) {
+	if len(lost) == 0 {
+		return
+	}
+	text := "The phone bridge's memory file was damaged, by a crash or a full disk. Everything readable was kept, and a copy of the file as it was is beside it."
+	call := false
+	for _, k := range lost {
+		kind, _, _ := strings.Cut(k, "/")
+		if kind == "" {
+			kind = "unknown"
+		}
+		b.log.Printf("the state file was damaged: an entry is lost (%s)", kind)
+		call = call || kind == "dialog" || kind == "unknown"
+	}
+	if call {
+		text += " It may have forgotten a call that is still up at the phone company and costs money there: look at the active calls in your account."
+	}
+	b.note(fmt.Sprintf("damaged:%d", time.Now().Unix()), text)
 }
 
 func (l *line) setUpCalls() error {
@@ -139,26 +172,12 @@ func (l *line) setUpCalls() error {
 	return nil
 }
 
-// Run bridges until ctx ends or the server refuses the bridge. While hcpd
-// isn't up it waits for it. A Bridge runs once.
+// Run bridges until ctx ends or the server refuses the bridge. A Bridge
+// runs once. The lines don't wait for hcpd: the phone company must hear of
+// the calls a crash left behind whether or not hcpd answers, and someone
+// who calls meanwhile can leave a message.
 func (b *Bridge) Run(ctx context.Context) error {
 	defer b.st.Close()
-	for wait := b.short(time.Second); ; wait = min(2*wait, time.Minute) {
-		err := b.hello(ctx)
-		if err == nil {
-			break
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		if !hcp.Transient(err) {
-			return err
-		}
-		b.log.Printf("waiting for hcpd: %v", err)
-		if sleepCtx(ctx, wait) != nil {
-			return ctx.Err()
-		}
-	}
 	b.savePartial()
 	ctx, cancel := context.WithCancel(ctx)
 	defer b.work.Wait()
@@ -180,20 +199,82 @@ func (b *Bridge) Run(ctx context.Context) error {
 		if l.sip != nil {
 			spawn(l.sip.Run)
 		}
-		if l.texts != nil {
-			spawn(l.pollLoop)
-			spawn(l.sendLoop)
-		}
 	}
-	spawn(b.voicemailLoop)
-	spawn(b.noteLoop)
-	spawn(b.webhooks)
-	spawn(b.follow)
+	spawn(func(ctx context.Context) error {
+		if err := b.meet(ctx); err != nil {
+			return err
+		}
+		for _, l := range b.lines {
+			if l.texts != nil {
+				spawn(l.pollLoop)
+				spawn(l.sendLoop)
+			}
+		}
+		spawn(b.voicemailLoop)
+		spawn(b.noteLoop)
+		spawn(b.missedLoop)
+		spawn(b.webhooks)
+		spawn(b.follow)
+		return nil
+	})
 	select {
 	case err := <-errs:
 		return err
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+// meet says hello to hcpd until it works. When hcpd refuses the bridge it
+// gives up, but not before the phone company knows of every call that is
+// over.
+func (b *Bridge) meet(ctx context.Context) error {
+	for wait := b.short(time.Second); ; wait = min(2*wait, time.Minute) {
+		err := b.hello(ctx)
+		if err == nil {
+			close(b.ready)
+			return nil
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if away(err) {
+			b.log.Printf("waiting for hcpd: %v", err)
+		} else {
+			b.refused.Store(&err)
+			n := len(b.st.Keys("dialog/"))
+			if n == 0 {
+				return err
+			}
+			b.log.Printf("hcpd refuses the bridge: %v. It stays up until the phone company knows that %d calls are over", err, n)
+		}
+		if sleepCtx(ctx, wait) != nil {
+			return ctx.Err()
+		}
+	}
+}
+
+// away: hcpd can't be used for now, and may be again.
+func away(err error) bool {
+	var bad *hcp.BadAnswer
+	return hcp.Transient(err) || errors.As(err, &bad)
+}
+
+// met waits until hcpd knows the bridge.
+func (b *Bridge) met(ctx context.Context) error {
+	select {
+	case <-b.ready:
+		return nil
+	default:
+	}
+	if err := b.refused.Load(); err != nil {
+		return *err
+	}
+	select {
+	case <-b.ready:
+		return nil
+	case <-ctx.Done():
+		return errors.New("hcpd can't be reached")
 	}
 }
 
@@ -223,13 +304,14 @@ func (b *Bridge) features() []string {
 // hello checks the bridge's registration, declares its lines, ends calls a
 // crash left behind and, the first time, starts the event cursor at now.
 func (b *Bridge) hello(ctx context.Context) error {
-	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
+	var self hcp.Bridge
+	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &self); err != nil {
 		return fmt.Errorf("hcp: %w", err)
 	}
-	if b.self.Net != Net {
-		return fmt.Errorf("this HCP bridge is registered for %q, not %q", b.self.Net, Net)
+	if self.Net != Net {
+		return fmt.Errorf("this HCP bridge is registered for %q, not %q", self.Net, Net)
 	}
-	if b.self.Owner == "" {
+	if self.Owner == "" {
 		return errors.New("this HCP bridge has no owner yet: an admin must name one")
 	}
 	lines := []map[string]string{}
@@ -238,18 +320,23 @@ func (b *Bridge) hello(ctx context.Context) error {
 			lines = append(lines, map[string]string{"id": l.ID, "label": l.Label})
 		}
 	}
-	if err := b.hcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": b.features(), "relays_household": false, "lines": lines}, &b.self); err != nil {
+	if err := b.hcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": b.features(), "relays_household": false, "lines": lines}, &self); err != nil {
 		return fmt.Errorf("hcp: declaring the lines: %w", err)
 	}
-	var old []hcp.Call
-	if err := b.hcp.Do(ctx, "GET", "/bridge/calls", "", nil, &old); err != nil {
-		if !hcp.IsCode(err, "forbidden") {
-			return fmt.Errorf("hcp: %w", err)
-		}
+	b.self = self // read only after ready closes
+	old, err := b.hcp.LiveCalls(ctx)
+	switch {
+	case hcp.IsCode(err, "forbidden"):
 		b.log.Printf("hcpd: calls aren't allowed for this bridge yet: an admin turns them on under Admin › Bridges")
+	case hcp.Transient(err):
+		return fmt.Errorf("hcp: %w", err)
+	case err != nil: // hcpd ends calls without anyone in them itself
+		b.log.Printf("hcpd: the calls a crash left there can't be listed: %v", err)
 	}
 	for _, c := range old {
-		b.hcp.EndCall(ctx, c.ID)
+		if err := b.hcp.EndCall(ctx, c.ID); err != nil {
+			b.log.Printf("call %s: ending it: %v", c.ID, err)
+		}
 	}
 	var cur int64
 	if b.st.Get("cursor", &cur) {

@@ -99,6 +99,13 @@ type NetError struct{ Err error }
 func (e *NetError) Error() string { return "hcp unreachable: " + e.Err.Error() }
 func (e *NetError) Unwrap() error { return e.Err }
 
+// BadAnswer is a good status with something in it that can't be read:
+// another version of hcpd, or something else that answers in its place.
+type BadAnswer struct{ Err error }
+
+func (e *BadAnswer) Error() string { return "hcp: unreadable answer: " + e.Err.Error() }
+func (e *BadAnswer) Unwrap() error { return e.Err }
+
 // Transient reports an error worth trying again later: hcpd didn't answer,
 // or answered with a server error or rate_limited.
 func Transient(err error) bool {
@@ -233,8 +240,13 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 			}
 			return e
 		}
+		if out == nil && len(b) > 0 && !json.Valid(b) { // not hcpd: a proxy's page
+			return &BadAnswer{errors.New("not JSON")}
+		}
 		if out != nil && len(b) > 0 {
-			return json.Unmarshal(b, out)
+			if err := json.Unmarshal(b, out); err != nil {
+				return &BadAnswer{err}
+			}
 		}
 		return nil
 	}
@@ -517,6 +529,22 @@ type Call struct {
 		State    string `json:"state"`
 		Returned bool   `json:"returned"`
 	} `json:"transferred_from"`
+}
+
+// LiveCall is a call in progress as GET /bridge/calls lists it: unlike in
+// Call, its line is only an id.
+type LiveCall struct {
+	ID        string    `json:"id"`
+	State     string    `json:"state"`
+	Line      string    `json:"line"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+// LiveCalls lists the calls hcpd thinks this bridge carries.
+func (c *Client) LiveCalls(ctx context.Context) ([]LiveCall, error) {
+	var out []LiveCall
+	err := c.Do(ctx, "GET", "/bridge/calls", "", nil, &out)
+	return out, err
 }
 
 // StartCall rings the owner in a portal for an incoming call.

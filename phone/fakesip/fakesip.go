@@ -15,6 +15,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/base64"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"math/big"
@@ -54,10 +55,14 @@ type Provider struct {
 	Transport      string // tls or udp
 	MinExpires     int    // refuse shorter registrations with 423
 	Roots          *x509.CertPool
-	Session        int  // session timers of this many seconds; 0: the provider has none
-	MinSE          int  // refuse shorter ones with 422
-	NoUpdate       bool // refresh by re-INVITE only
-	NAT            *NAT // nil: no router in between
+	PEM            []byte // the same, for another process
+	Session        int    // session timers of this many seconds; 0: the provider has none
+	MinSE          int    // refuse shorter ones with 422
+	NoUpdate       bool   // refresh by re-INVITE only
+	Refresher      string // who it says refreshes: uac if empty, "-" to name nobody
+	Lenient        bool   // it agrees to a timer and never ends a call by it
+	RefuseRefresh  int    // the status it answers refreshes with
+	NAT            *NAT   // nil: no router in between
 
 	ua   *sipgo.UserAgent
 	srv  *sipgo.Server
@@ -116,7 +121,7 @@ func New(transport string, nat *NAT) (*Provider, error) {
 		if err != nil {
 			return nil, err
 		}
-		p.Roots = roots
+		p.Roots, p.PEM = roots, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]})
 		ln, err := net.Listen("tcp4", Host+":0")
 		if err != nil {
 			return nil, err
@@ -356,7 +361,7 @@ func (p *Provider) onInvite(r *sip.Request, tx sip.ServerTransaction) {
 	c.setUp()
 	hs := []sip.Header{sip.NewHeader("Content-Type", "application/sdp")}
 	if p.Session > 0 && asked > 0 {
-		hs = append(hs, sip.NewHeader("Require", "timer"), sip.NewHeader("Session-Expires", fmt.Sprintf("%d;refresher=uac", p.Session)))
+		hs = append(hs, sip.NewHeader("Require", "timer"), sip.NewHeader("Session-Expires", p.expires()))
 		if !p.NoUpdate {
 			hs = append(hs, sip.NewHeader("Allow", "INVITE, ACK, BYE, CANCEL, UPDATE"))
 		}
@@ -372,6 +377,10 @@ func (p *Provider) onRefresh(r *sip.Request, tx sip.ServerTransaction) {
 	if p.count(r) {
 		return
 	}
+	if p.RefuseRefresh != 0 {
+		tx.Respond(sip.NewResponseFromRequest(r, p.RefuseRefresh, "No", nil))
+		return
+	}
 	for _, c := range p.all() {
 		if c.srv != nil && c.srv.InviteRequest.CallID().Value() == r.CallID().Value() && c.Up() {
 			var body []byte
@@ -382,13 +391,23 @@ func (p *Provider) onRefresh(r *sip.Request, tx sip.ServerTransaction) {
 			if body != nil {
 				res.AppendHeader(sip.NewHeader("Content-Type", "application/sdp"))
 			}
-			res.AppendHeader(sip.NewHeader("Session-Expires", fmt.Sprintf("%d;refresher=uac", p.Session)))
+			res.AppendHeader(sip.NewHeader("Session-Expires", p.expires()))
 			tx.Respond(res)
 			c.renew()
 			return
 		}
 	}
 	tx.Respond(sip.NewResponseFromRequest(r, 481, "Call/Transaction Does Not Exist", nil))
+}
+
+func (p *Provider) expires() string {
+	switch p.Refresher {
+	case "":
+		return fmt.Sprintf("%d;refresher=uac", p.Session)
+	case "-":
+		return strconv.Itoa(p.Session)
+	}
+	return fmt.Sprintf("%d;refresher=%s", p.Session, p.Refresher)
 }
 
 func (p *Provider) all() []*Call {
@@ -399,6 +418,9 @@ func (p *Provider) all() []*Call {
 
 // renew starts the session timer afresh: without another the call ends.
 func (c *Call) renew() {
+	if c.p.Lenient {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.expiry != nil {

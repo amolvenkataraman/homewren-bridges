@@ -30,6 +30,10 @@ var (
 )
 
 func TestMain(m *testing.M) {
+	if p := os.Getenv("HCP_PHONE_TEST_PROCESS"); p != "" {
+		bridgeProcess(p)
+		return
+	}
 	code := func() int {
 		if os.Getenv("DATABASE_URL") == "" {
 			return m.Run()

@@ -37,3 +37,22 @@ func TestVoIPmsClockChange(t *testing.T) {
 		t.Fatalf("%d texts, want 1", got)
 	}
 }
+
+// An identical text sent just before, already known as another one, doesn't
+// settle a text whose fate is unknown.
+func TestVoIPmsFindSkipsKnownTexts(t *testing.T) {
+	at := time.Now().Truncate(time.Second)
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Write([]byte(`{"status":"success","sms":[{"id":"111","date":"` + at.Add(time.Hour).UTC().Format("2006-01-02 15:04:05") + `","type":"0","did":"4155550100","contact":"4155550123","message":"ok"}]}`))
+	}))
+	defer s.Close()
+	p := NewVoIPms(s.URL, "alice@example.com", "k", "+14155550100", nil)
+	out := Out{From: "+14155550100", To: "+14155550123", Text: "ok", At: at}
+	if id, ok, err := p.Find(t.Context(), out); id != "sms:111" || !ok || err != nil {
+		t.Fatalf("%q %v %v", id, ok, err)
+	}
+	out.Known = func(id string) bool { return id == "sms:111" }
+	if id, ok, _ := p.Find(t.Context(), out); ok {
+		t.Errorf("took %q, which is another text", id)
+	}
+}

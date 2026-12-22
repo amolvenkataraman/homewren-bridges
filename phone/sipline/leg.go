@@ -54,26 +54,27 @@ type Leg struct {
 	onKey atomic.Pointer[func(rune)]
 	keyTS uint32
 
-	mu       sync.Mutex
-	state    int // 0 trying, 1 answered, 2 over
-	version  int
-	answer   []byte // our SDP answer, for a repeated INVITE
-	theirs   *sdp
-	seq      uint32
-	localTag string
-	local    sip.Uri
-	remote   sip.Header // To of requests we send
-	fromTag  string     // the other side's tag
-	target   sip.Uri
-	routes   []string
-	invite   *sip.Request // ours
-	peer     string       // the provider's server this call is with
-	since    time.Time    // up since
-	paid     bool         // the provider has, or may have, a call to end
-	session  session
-	final    chan int // incoming: what to answer
-	ctx      context.Context
-	cancel   context.CancelFunc
+	mu        sync.Mutex
+	state     int // 0 trying, 1 answered, 2 over
+	version   int
+	answer    []byte // our SDP answer, for a repeated INVITE
+	theirs    *sdp
+	seq       uint32
+	localTag  string
+	local     sip.Uri
+	remote    sip.Header // To of requests we send
+	fromTag   string     // the other side's tag
+	target    sip.Uri
+	routes    []string
+	invite    *sip.Request // ours
+	peer      string       // the provider's server this call is with
+	since     time.Time    // up since
+	unwritten bool         // the journal doesn't have it: the disk is full
+	paid      bool         // the provider has, or may have, a call to end
+	session   session
+	final     chan int // incoming: what to answer
+	ctx       context.Context
+	cancel    context.CancelFunc
 
 	acked chan struct{}
 	gone  chan struct{}
@@ -163,6 +164,9 @@ func (g *Leg) fill() {
 			return
 		case <-t.C:
 		}
+		if n%100 == 0 {
+			g.writeAgain()
+		}
 		if time.Now().UnixMilli()-g.sent.Load() < 100 {
 			continue
 		}
@@ -227,8 +231,23 @@ func (g *Leg) dialog() Dialog {
 // hangup can overtake it.
 func (g *Leg) owed() {
 	g.paid, g.since = true, time.Now().UTC()
-	if err := g.line.cfg.Journal.Save(g.dialog()); err != nil {
-		g.line.log.Printf("line %s: writing down a call: %v", g.line.cfg.Name, err)
+	g.write()
+}
+
+func (g *Leg) write() {
+	err := g.line.cfg.Journal.Save(g.dialog())
+	if err != nil && !g.unwritten {
+		g.line.log.Printf("line %s: a call can't be written down (tried again while it lasts): %v", g.line.cfg.Name, err)
+	}
+	g.unwritten = err != nil
+}
+
+// writeAgain makes up for a write that failed.
+func (g *Leg) writeAgain() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.unwritten && g.state == 1 {
+		g.write()
 	}
 }
 

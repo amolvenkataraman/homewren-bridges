@@ -248,17 +248,33 @@ func (b *Bridge) kickVoicemail() {
 	}
 }
 
+const voicemailTries = 72 * time.Hour
+
 // voicemailLoop posts finished recordings, trying until the server has them.
+// One the server refuses is tried once an hour for voicemailTries, then put
+// aside: nothing is deleted.
 func (b *Bridge) voicemailLoop(ctx context.Context) error {
+	refused := map[string]time.Time{} // when it was last tried
 	for {
 		wavs, _ := filepath.Glob(filepath.Join(b.spool, "*.wav"))
 		left := false
 		for _, w := range wavs {
+			if at, ok := refused[w]; ok && time.Since(at) < b.short(time.Hour) {
+				left = true
+				continue
+			}
 			if err := b.postVoicemail(ctx, strings.TrimSuffix(filepath.Base(w), ".wav")); err != nil && ctx.Err() == nil {
 				b.log.Printf("posting a voicemail (kept, tried again): %v", err)
 				left = true
 				if permanent(err) {
-					b.note("vm:"+filepath.Base(w), "A voicemail can't be brought over: the server refused it ("+err.Error()+"). It is kept on the bridge's computer as "+w+" and tried again.")
+					refused[w] = time.Now()
+					aside := strings.TrimSuffix(w, ".wav") + ".refused"
+					if fi, serr := os.Stat(w); serr == nil && time.Since(fi.ModTime()) > voicemailTries && os.Rename(w, aside) == nil {
+						delete(refused, w)
+						b.log.Printf("a voicemail the server keeps refusing is put aside: %s", aside)
+						continue
+					}
+					b.note("vm:"+filepath.Base(w), "A voicemail can't be brought over: the server refused it ("+err.Error()+"). It is kept on the bridge's computer as "+w+" and tried again for three days. After that its name ends in .refused; it is an ordinary WAV file.")
 				}
 			}
 		}
