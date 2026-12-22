@@ -132,6 +132,9 @@ var (
 	Ringback = Tone{Freqs: []float64{440, 480}, On: 2 * Rate, Off: 4 * Rate, Level: 0.12}
 	// Beep starts a voicemail recording.
 	Beep = Tone{Freqs: []float64{1000}, On: Rate * 4 / 10, Off: Rate / 10, Level: 0.2}
+	// Recording tells the far side that the call is being recorded (1400 Hz
+	// is what recorders have long used for it).
+	Recording = Tone{Freqs: []float64{1400}, On: Rate * 3 / 10, Off: Rate / 10, Level: 0.2}
 )
 
 // Samples makes n samples of a tone starting at sample at.

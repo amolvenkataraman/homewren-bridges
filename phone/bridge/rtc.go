@@ -39,6 +39,7 @@ type endpoint struct {
 	pc    *webrtc.PeerConnection
 	track *webrtc.TrackLocalStaticRTP
 	out   *audio.Stream
+	rec   recording
 	src   uint32 // the device we listen to, when there are two
 	srcAt time.Time
 }
@@ -59,6 +60,9 @@ type signal struct {
 	SDP    string `json:"sdp"`
 	Digits string `json:"digits"`
 	Reason string `json:"reason"`
+	ID     string `json:"id"`    // call.recording
+	State  string `json:"state"` // on, off
+	Every  int    `json:"tone_every"`
 	People []struct {
 		Addr      string `json:"addr"`
 		Connected bool   `json:"connected"`
@@ -171,7 +175,8 @@ func (e *endpoint) session(sid string) (again, reset bool) {
 		return ws.Write(c, websocket.MessageText, b)
 	}
 	send(map[string]string{"op": "auth", "token": e.b.cfg.HCPToken})
-	if send(map[string]string{"op": "call.join", "call": e.call, "sid": sid, "codec": e.codec.String()}) != nil {
+	defer e.lost()
+	if send(map[string]any{"op": "call.join", "call": e.call, "sid": sid, "codec": e.codec.String(), "notices": []string{"recording"}}) != nil {
 		return true, false
 	}
 	go func() { // notice a dead connection; leave politely
@@ -218,6 +223,11 @@ func (e *endpoint) session(sid string) (again, reset bool) {
 			e.people.Store(int32(n))
 		case "call.dtmf":
 			e.onKeys(e, s.Digits)
+		case "call.recording":
+			id := s.ID
+			e.record(s.State == "on", id, s.Every, func() {
+				send(map[string]string{"op": "call.recording_ok", "call": e.call, "sid": sid, "id": id})
+			})
 		case "call.closed":
 			return s.Reason == "failed", true
 		case "error":

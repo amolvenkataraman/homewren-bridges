@@ -355,15 +355,19 @@ func (p *person) media(call string, tone float64) *app {
 	t.Cleanup(a.crash)
 	a.send(map[string]any{"op": "auth", "token": p.token})
 	a.sid = fmt.Sprintf("app-%s-%d", p.addr, time.Now().UnixNano())
-	a.send(map[string]any{"op": "call.join", "call": call, "sid": a.sid})
+	a.send(map[string]any{"op": "call.join", "call": call, "sid": a.sid, "notices": []string{"recording"}})
 	go func() {
 		for {
 			_, b, err := a.ws.Read(a.ctx)
 			if err != nil {
 				return
 			}
-			var f struct{ Op, SDP string }
+			var f struct{ Op, SDP, ID, State string }
 			json.Unmarshal(b, &f)
+			if f.Op == "call.recording" && f.State == "on" {
+				a.send(map[string]any{"op": "call.recording_ok", "call": call, "sid": a.sid, "id": f.ID})
+				continue
+			}
 			if f.Op != "call.offer" || a.pc.SetRemoteDescription(webrtc.SessionDescription{Type: webrtc.SDPTypeOffer, SDP: f.SDP}) != nil {
 				continue
 			}

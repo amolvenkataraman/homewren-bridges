@@ -46,6 +46,9 @@ type phoneCall struct {
 	hung     bool
 	paid     *meter // the time it may still take
 	n        int    // samples of tone played
+	notice   notice
+
+	beeping atomic.Bool // the recording tone sounds instead of the person
 
 	route atomic.Pointer[route]
 }
@@ -353,7 +356,9 @@ func (p *phoneCall) join(id string) *endpoint {
 	return p.l.b.join(id, p.codec, func(ep *endpoint, pkt *rtp.Packet) {
 		switch r := p.route.Load(); ep {
 		case r.person:
-			p.leg.Write(ep, pkt)
+			if !p.beeping.Load() {
+				p.leg.Write(ep, pkt)
+			}
 		case r.a:
 			r.b.write(ep, pkt)
 		case r.b:
@@ -602,7 +607,10 @@ func (p *phoneCall) tick() {
 	}
 	listening := r.person != nil && r.person.people.Load() > 0
 	if up && !listening { // on hold, or nobody there: never silence
+		p.noTone()
 		p.leg.Write(p, p.tone(&audio.Hold))
+	} else if up {
+		p.recordTone(r.person, now)
 	}
 	if lent, first := p.asking(); lent != nil && lent.call.State == "ringing" {
 		first.ep.write(p, p.tone(&audio.Ringback))

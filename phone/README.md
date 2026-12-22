@@ -346,9 +346,18 @@ the tone; it will be recorded." The bundled greeting is only tones and can't say
 so. It is a WAV file, 16-bit mono 8000 Hz: name it in the config (an absolute
 path), or send it to the bridge in its chat with the text `greeting home`.
 
-Only voicemail is ever recorded, never a call. A recording waits in
+The bridge records only voicemail. A voicemail waits in
 `state_dir` (mode 0600) while your server is down, and is deleted once
 delivered. Messages under a second and a half are dropped.
+
+### Recording a call
+
+Anyone in a call can record it in their app, if the server's admin allows it.
+Your server does the recording. The bridge tells the person on the phone: two
+short tones (1400 Hz) when it starts and one every 15 seconds, in place of the
+voice for a moment. The server starts to record only after the bridge has
+played the first tones, and stops when the call is transferred. In many places
+the law wants more than a tone: say that you're recording as well.
 
 ## Texts
 
