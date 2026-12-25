@@ -208,3 +208,17 @@ func TestJournalFull(t *testing.T) {
 	j.free.Store(true)
 	wait(t, "the call in the journal", 5*time.Second, func() bool { return len(j.All()) == 1 })
 }
+
+// A router that restarts forgets the connection without a word. Hanging up
+// then must not wait for the next registration: the call costs money.
+func TestHangupOnDeadConnection(t *testing.T) {
+	r := start(t, "tls", nil, func(c *Config, p *fakesip.Provider) {
+		p.SetPhone(friend, fakesip.Phone{Tone: 400})
+	})
+	r.registered()
+	g, c := r.call(t)
+	time.Sleep(500 * time.Millisecond) // until our ACK is there
+	r.p.Forget()
+	g.Hangup()
+	wait(t, "the end", 20*time.Second, func() bool { return !c.Up() && r.l.Ending() == 0 })
+}

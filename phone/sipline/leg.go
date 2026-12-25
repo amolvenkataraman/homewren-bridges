@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,6 +36,20 @@ type Event struct {
 	Code   int    // Ended: the SIP status
 	Reason string // Ended: the provider's words
 	Far    bool   // Ended: by the other side
+	cause  string // Ended: its Reason header (RFC 3326)
+}
+
+var q850RE = regexp.MustCompile(`(?i)\bQ\.850\s*;(?:.*;)?\s*cause=([0-9]+)`)
+
+var longNumber = regexp.MustCompile(`\+?[0-9]{6,}`)
+
+// q850 is the telephone network's cause in a Reason header, or 0.
+func q850(cause string) int {
+	if m := q850RE.FindStringSubmatch(cause); m != nil {
+		n, _ := strconv.Atoi(m[1])
+		return n
+	}
+	return 0
 }
 
 // Leg is one call with the provider.
@@ -263,6 +278,9 @@ func (g *Leg) mine(r *sip.Request) bool {
 // Dial calls a number. Its progress comes on Events.
 func (l *Line) Dial(number string) (*Leg, error) {
 	if ok, why := l.Status(); !ok {
+		if why == ErrPassword.Error() {
+			return nil, ErrPassword
+		}
 		return nil, errors.New(why)
 	}
 	g, err := l.newLeg(number, token())
@@ -336,11 +354,12 @@ func (g *Leg) dial() {
 				continue
 			}
 		}
-		reason := res.Reason
-		if h := res.GetHeader("Reason"); h != nil {
-			reason = h.Value()
+		e := Event{Kind: Ended, Code: res.StatusCode, Reason: strings.TrimSpace(res.Reason), Far: true}
+		for _, h := range res.GetHeaders("Reason") {
+			e.cause += h.Value() + "\n"
 		}
-		g.finish(Event{Kind: Ended, Code: res.StatusCode, Reason: reason, Far: true})
+		l.log.Printf("line %s: the phone company refused a call: %d %s", l.cfg.Name, e.Code, longNumber.ReplaceAllString(e.Reason, "…")) // never whom it was to
+		g.finish(e)
 		return
 	}
 }
@@ -374,6 +393,9 @@ func (g *Leg) tryInvite(r *sip.Request) *sip.Response {
 		case <-tx.Done():
 			if heard && !cancelled { // the connection went while it rang: it may still be ringing there
 				go g.cancelling(r, nil)
+			}
+			if !heard {
+				g.line.deaf()
 			}
 			g.finish(Event{Kind: Ended, Code: 408, Reason: "The provider didn't answer."})
 			return nil
@@ -732,9 +754,56 @@ const allow = "INVITE, ACK, CANCEL, BYE, UPDATE, OPTIONS, INFO"
 
 func noChange(*sipgo.Client, *sip.Request) error { return nil }
 
+// telnyxCode is Telnyx's own word at the end of a refusal's reason, such as
+// "Connection has no Outbound Profile assigned D38": the status alone (403
+// for most of them) doesn't say what to do.
+var telnyxCode = regexp.MustCompile(`\bD([0-9]{1,2})$`)
+
+// telnyxWhy explains those an owner can do something about, or that another
+// status would explain wrongly (support.telnyx.com, "Telnyx SIP Response Codes").
+var telnyxWhy = map[string]string{
+	"1": tooMany, "2": tooMany, "3": tooMany, "22": tooMany,
+	"7": spent, "39": spent, "24": "The phone company refused the call: it costs more a minute than the most your outbound voice profile allows.",
+	"13": "The phone company refused the call: calls to that country aren't turned on. Add it to your outbound voice profile there.",
+	"15": noProfile, "38": noProfile,
+	"16": "The phone company refused the call: this line's SIP connection is turned off there.",
+	"17": noAccount, "18": noAccount, "19": noAccount,
+	"35": notYours, "49": notYours, "51": notYours, "63": notYours, "64": notYours,
+	"60": "The phone company only lets this account call numbers that are verified there. New accounts often start that way: raise the account's level.",
+	"66": "The phone company refused the call: this number was called too often today.",
+}
+
+const (
+	tooMany   = "The phone company refused the call: too many calls at once for this account."
+	spent     = "The phone company refused the call: today's spending limit is reached."
+	noProfile = "The phone company refused the call: this line has no working outbound voice profile there. Give its connection one."
+	noAccount = "The phone company account is turned off or out of money."
+	notYours  = "The phone company refused the call: it doesn't accept this line's number as the caller. Check that the number belongs to the account and is ready."
+)
+
 // Why puts a failed call into words for the caller. state is what the call
 // ends as: busy, no_answer, refused or failed.
 func (e Event) Why() (state, reason string) {
+	if m := telnyxCode.FindStringSubmatch(e.Reason); m != nil && telnyxWhy[m[1]] != "" {
+		return "failed", telnyxWhy[m[1]]
+	}
+	if e.Code == 603 && (strings.EqualFold(e.Reason, "Network Blocked") || strings.Contains(e.cause, "v=analytics")) {
+		return "failed", "A phone company on the way blocked the call as possible spam. They never saw it."
+	}
+	// The network's own cause (Q.850) says more than the status it was given.
+	switch q850(e.cause) {
+	case 17:
+		return "busy", ""
+	case 18, 19:
+		return "no_answer", ""
+	case 21:
+		if e.Code != 403 && e.Code != 603 || telnyxCode.MatchString(e.Reason) {
+			break
+		}
+		return "refused", "They declined the call."
+	case 1, 22, 28:
+		return "failed", "This number isn't in service."
+	}
 	switch e.Code {
 	case 486, 600:
 		return "busy", ""
@@ -758,7 +827,7 @@ func (e Event) Why() (state, reason string) {
 			return "failed", e.Reason
 		}
 		return "failed", "The phone company and this server don't agree on audio settings (encryption, or codecs)."
-	case 503:
+	case 500, 502, 503, 504:
 		return "failed", "The phone company has a problem right now. Try again in a minute."
 	}
 	return "failed", "The call didn't go through."

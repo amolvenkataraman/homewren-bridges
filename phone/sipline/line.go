@@ -356,12 +356,21 @@ func (l *Line) runRegister(ctx context.Context) error {
 		if l.cfg.Transport == "udp" {
 			again = min(again, time.Minute)
 		}
+		l.noticeSilence()
+		ping := time.Now().Add(l.cfg.Keepalive)
 		for end := time.Now().Add(again); time.Now().Before(end); {
-			if err := sleep(ctx, min(l.cfg.Keepalive, time.Until(end)), l.poke); err != nil {
+			if err := sleep(ctx, min(l.cfg.Keepalive, 5*time.Second, time.Until(end)), l.poke); err != nil {
 				return ctx.Err()
 			}
-			if !l.keepalive() {
+			if !l.connected() {
 				break // the connection is gone: register now
+			}
+			if time.Now().Before(ping) {
+				continue
+			}
+			ping = time.Now().Add(l.cfg.Keepalive)
+			if !l.keepalive() {
+				break
 			}
 		}
 	}
@@ -380,6 +389,56 @@ func (l *Line) conn() sip.Connection {
 		return nil
 	}
 	return c
+}
+
+func (l *Line) connected() bool {
+	if l.udp != nil {
+		return true
+	}
+	c := l.conn()
+	if c == nil {
+		return false
+	}
+	c.TryClose()
+	return true
+}
+
+// silence is how long what we sent may go unconfirmed before the connection
+// counts as dead. A router that restarted forgets it without a word, and by
+// itself the system goes on trying for a quarter of an hour: no call could
+// come in, and none could be ended.
+const silence = 15 * time.Second
+
+func (l *Line) noticeSilence() {
+	c := l.conn()
+	if c == nil {
+		return
+	}
+	defer c.TryClose()
+	t, ok := c.(*sip.TCPConnection)
+	if !ok {
+		return
+	}
+	n := t.Conn
+	if s, ok := n.(*tls.Conn); ok {
+		n = s.NetConn()
+	}
+	if s, ok := n.(*net.TCPConn); ok {
+		userTimeout(s, silence)
+	}
+}
+
+// deaf: a request got no answer at all. Over TCP that is a dead connection:
+// the next try must be on a new one.
+func (l *Line) deaf() {
+	if l.udp != nil {
+		return
+	}
+	l.dropConn()
+	select {
+	case l.poke <- struct{}{}:
+	default:
+	}
 }
 
 // keepalive holds the router's mapping open (RFC 5626) and notices a dead
@@ -415,6 +474,9 @@ type registration struct {
 	callID, tag string
 	seq         uint32
 }
+
+// ErrPassword: the provider refused the user name or password.
+var ErrPassword error = &authError{"the provider refused the user name or password"}
 
 type authError struct{ s string }
 
@@ -566,7 +628,7 @@ func (l *Line) register(ctx context.Context, reg *registration, expires time.Dur
 		case 401, 407:
 			h := res.GetHeader("WWW-Authenticate")
 			if tried && (h == nil || !strings.Contains(strings.ToLower(h.Value()), "stale=true")) {
-				return 0, &authError{"the provider refused the user name or password"}
+				return 0, ErrPassword
 			}
 			tried, auth = true, res
 		case 403:
@@ -622,8 +684,19 @@ func (l *Line) forUs(r *sip.Request) bool {
 }
 
 // caller reads who is calling: the number the network vouches for, else
-// what the caller says. "" is a hidden number.
+// what the caller says. "" is a hidden number: networks may send it along
+// all the same, marked as not to be shown (RFC 3323, 3325).
 func caller(r *sip.Request) string {
+	for _, h := range r.GetHeaders("Privacy") {
+		for _, p := range strings.FieldsFunc(strings.ToLower(h.Value()), func(c rune) bool { return c == ';' || c == ',' || c == ' ' }) {
+			if p == "id" || p == "user" || p == "header" {
+				return ""
+			}
+		}
+	}
+	if h := r.GetHeader("Remote-Party-ID"); h != nil && strings.Contains(strings.ToLower(h.Value()), "privacy=full") {
+		return ""
+	}
 	for _, name := range []string{"P-Asserted-Identity", "Remote-Party-ID"} {
 		if h := r.GetHeader(name); h != nil {
 			v := h.Value()

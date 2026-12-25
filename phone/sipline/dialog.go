@@ -174,6 +174,9 @@ func (l *Line) bye(d *Dialog, peer string) (done bool, err error) {
 		}
 		res, err := l.do(ctx, r)
 		if err != nil {
+			if ctx.Err() != nil {
+				l.deaf()
+			}
 			return false, err
 		}
 		c := res.StatusCode

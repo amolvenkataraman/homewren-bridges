@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/emiago/sipgo"
@@ -151,10 +152,43 @@ func (t *tracker) Accept() (net.Conn, error) {
 			c.Close()
 			return t.Accept()
 		}
+		c = &wire{Conn: c}
 		t.p.conns = append(t.p.conns, c)
 		t.p.mu.Unlock()
 	}
 	return c, err
+}
+
+// wire is a connection that can go dead without a word, as one does when a
+// router in between restarts.
+type wire struct {
+	net.Conn
+	dead atomic.Bool
+}
+
+func (w *wire) Read(b []byte) (int, error) {
+	for {
+		n, err := w.Conn.Read(b)
+		if err != nil || !w.dead.Load() {
+			return n, err
+		}
+	}
+}
+
+func (w *wire) Write(b []byte) (int, error) {
+	if w.dead.Load() {
+		return len(b), nil
+	}
+	return w.Conn.Write(b)
+}
+
+// Forget makes the connections there are now dead. New ones work.
+func (p *Provider) Forget() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for _, c := range p.conns {
+		c.(*wire).dead.Store(true)
+	}
 }
 
 // Addr is host:port for SIP.
