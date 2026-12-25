@@ -90,3 +90,37 @@ func TestTelnyxLaterIdenticalText(t *testing.T) {
 		t.Errorf("%q, %v", id, err)
 	}
 }
+
+// Telnyx answers 429 both when it is asked too quickly and when the day's
+// spending limit is reached. Only the first passes by itself.
+func TestTelnyxOutOfMoney(t *testing.T) {
+	status, code := 429, "40333"
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(status)
+		w.Write([]byte(`{"errors":[{"code":"` + code + `","title":"no","detail":"no"}]}`))
+	}))
+	defer s.Close()
+	p, err := NewTelnyx(s.URL, "k", "", "+14165550100", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	send := func() error {
+		_, err := p.Send(t.Context(), Out{Key: "a", From: "+14165550100", To: "+14165550123", Text: "hi", At: time.Now()})
+		return err
+	}
+	for _, x := range []struct {
+		status int
+		code   string
+	}{{429, "40333"}, {403, "20100"}, {403, "20012"}} {
+		status, code = x.status, x.code
+		var no *Refused
+		if err := send(); !errors.As(err, &no) || no.Why != whyMoney {
+			t.Errorf("%s: %v", code, err)
+		}
+	}
+	status, code = 429, "10011"
+	var no *Refused
+	if err := send(); err == nil || errors.As(err, &no) {
+		t.Errorf("too many requests is tried again: %v", err)
+	}
+}

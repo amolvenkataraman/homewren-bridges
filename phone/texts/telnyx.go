@@ -80,14 +80,18 @@ func telnyxWhy(code, detail string) string {
 		return fmt.Sprintf(whyRegister, "Telnyx")
 	case "40001", "40012", "40310":
 		return whyBadNumber
-	case "40002", "40003", "40015":
+	case "40002", "40003", "40015", "40017", "40322":
 		return whySpam
 	case "40309":
 		return whyNotAllowed
 	case "40317":
 		return whyTooBig
-	case "40333":
+	case "40302":
+		return "This text is too long to send: more than 10 parts. Send it in pieces."
+	case "40333", "20100", "20012":
 		return whyMoney
+	case "40150", "40329":
+		return "Telnyx refuses texts from this toll-free number until it is verified. Do that in the Telnyx portal."
 	case "40305":
 		return "Telnyx says this number isn't on a messaging profile. Check the number's messaging settings."
 	}
@@ -134,6 +138,9 @@ func (t *Telnyx) Send(ctx context.Context, o Out) (string, error) {
 	switch {
 	case st == 409 || st >= 500: // still working on the same key, or it broke
 		return "", &Unsure{&APIError{st, e.code(), detail}}
+	case e.code() == "40333" || e.code() == "20100" || e.code() == "20012":
+		// It says 429 like a passing "too many requests", but it lasts until
+		// somebody pays or midnight: the person should know now.
 	case st == 401 || st == 403 && e.code() == "" || st == 429 || e.code() == "40318":
 		return "", &APIError{st, e.code(), detail}
 	}
