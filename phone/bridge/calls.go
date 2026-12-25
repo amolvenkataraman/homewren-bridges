@@ -584,8 +584,8 @@ func (p *phoneCall) tone(t *audio.Tone) *rtp.Packet { return p.packet(toneFrame(
 // calls much sooner; this is for when hcpd is gone.
 const abandoned = 2 * time.Minute
 
-// ringOut is how long a call out may ring. Networks give up before that; one
-// that doesn't would ring for hours after everybody had left.
+// ringOut is how long a call out may ring. hcpd ends it sooner (90 s), and
+// networks give up; this is for when neither does.
 const ringOut = 2 * time.Minute
 
 // tick plays the tones and watches the clocks, every 20 ms.
