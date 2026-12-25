@@ -29,10 +29,19 @@ var (
 // route by location, which no internet line does reliably.
 var emergency = map[string]bool{"911": true, "112": true, "999": true, "000": true, "933": true, "988": true, "110": true, "118": true, "119": true, "08": true}
 
-// Digits strips the punctuation people type, keeping a leading +.
+// Digits strips the punctuation people type, keeping a leading +, and what
+// comes along when a number is copied: tel:, longer hyphens, and the unseen
+// marks around a number from a contact list.
 func Digits(s string) string {
-	s = strings.TrimSpace(s)
-	s = strings.TrimPrefix(s, "tel:")
+	s = strings.TrimSpace(strings.Map(func(r rune) rune {
+		if unicode.Is(unicode.Cf, r) {
+			return -1
+		}
+		return r
+	}, s))
+	if len(s) > 4 && strings.EqualFold(s[:4], "tel:") {
+		s = s[4:]
+	}
 	var b strings.Builder
 	for i, r := range s {
 		switch {
@@ -40,7 +49,7 @@ func Digits(s string) string {
 			b.WriteRune(r)
 		case r == '+' && i == 0:
 			b.WriteRune(r)
-		case strings.ContainsRune(" -().\u00a0\u2011\u2013", r):
+		case strings.ContainsRune(" -()./\u00a0\u2010\u2011\u2012\u2013\u2014", r):
 		default:
 			return ""
 		}

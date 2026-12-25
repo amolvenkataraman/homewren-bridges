@@ -56,3 +56,17 @@ func TestSender(t *testing.T) {
 		}
 	}
 }
+
+// A number pasted from a link, a contact list or a web page.
+func TestPasted(t *testing.T) {
+	for _, s := range []string{"tel:+1-416-555-0101", "TEL:4165550101", "\u202a+1 416 555 0101\u202c", "416\u2011555\u20110101", "\u00a0416\u00a0555\u00a00101", "416/555-0101", "\u2068(416) 555-0101\u2069"} {
+		if n, err := Parse(s); n != "+14165550101" {
+			t.Errorf("Parse(%q) = %q, %v", s, n, err)
+		}
+	}
+	for _, s := range []string{"tel:911", "\u202a911\u202c", "9\u20111\u20111"} {
+		if !IsEmergency(s) {
+			t.Errorf("%q is an emergency number", s)
+		}
+	}
+}
