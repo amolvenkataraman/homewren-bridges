@@ -220,7 +220,7 @@ func TestTwoCallsAtOnce(t *testing.T) {
 }
 
 func TestOutgoingEnds(t *testing.T) {
-	r := newRig(t, "voipms", func(c *bridge.Config) { c.Lines[0].MaxCallsPerDay = 5 })
+	r := newRig(t, "voipms", func(c *bridge.Config) { c.Lines[0].MaxCallsPerDay = 6 })
 	conv := r.open(r.alice, friend)
 	try := func(ph fakesip.Phone) hcp.Call {
 		r.sip.SetPhone(friend, ph)
@@ -237,6 +237,10 @@ func TestOutgoingEnds(t *testing.T) {
 	}
 	if c := try(fakesip.Phone{Code: 404}); c.Remote.State != "failed" {
 		t.Errorf("wrong number: %+v", c.Remote)
+	}
+	// It rings on, and nobody does anything: the call ends by itself.
+	if c := try(fakesip.Phone{Ring: time.Minute}); c.Remote.State != "no_answer" {
+		t.Errorf("rings on: %+v", c.Remote)
 	}
 	// Alice hears it ring, and gives up.
 	r.sip.SetPhone(friend, fakesip.Phone{Ring: time.Minute})

@@ -4,6 +4,7 @@ package bridge
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -218,11 +219,15 @@ func (p *phoneCall) dial(c hcp.Call) {
 	if err != nil {
 		p.paid.stop(time.Now())
 		b.log.Printf("line %s: %v", l.ID, err)
-		refuse("failed", "The line isn't connected to the phone company right now.")
+		why := "The line isn't connected to the phone company right now."
+		if errors.Is(err, sipline.ErrPassword) {
+			why = "The phone company refused this line's user name or password. They are in the phone bridge's settings."
+		}
+		refuse("failed", why)
 		return
 	}
 	p.leg, p.codec = leg, audio.PCMU
-	p.deadline = time.Now().Add(time.Duration(l.MaxCallMinutes)*time.Minute + time.Minute)
+	p.deadline = time.Now().Add(b.short(ringOut))
 	p.add(c)
 	p.run()
 }
@@ -474,6 +479,9 @@ func (p *phoneCall) onLeg(e sipline.Event) {
 		p.ringing = false
 		p.up = time.Now()
 		p.paid.connected(p.up)
+		if !p.leg.Incoming {
+			p.deadline = p.up.Add(time.Duration(p.l.MaxCallMinutes) * time.Minute)
+		}
 		if !p.leg.Incoming && len(p.calls) > 0 {
 			p.progress(p.calls[0].call.ID, "answered", "")
 		}
@@ -576,6 +584,10 @@ func (p *phoneCall) tone(t *audio.Tone) *rtp.Packet { return p.packet(toneFrame(
 // calls much sooner; this is for when hcpd is gone.
 const abandoned = 2 * time.Minute
 
+// ringOut is how long a call out may ring. Networks give up before that; one
+// that doesn't would ring for hours after everybody had left.
+const ringOut = 2 * time.Minute
+
 // tick plays the tones and watches the clocks, every 20 ms.
 func (p *phoneCall) tick() {
 	now := time.Now()
@@ -663,7 +675,7 @@ func (p *phoneCall) over(e sipline.Event) {
 	for _, s := range p.calls {
 		s.ep.close()
 		id = s.call.ID
-		if p.up.IsZero() && !p.leg.Incoming && !p.hung {
+		if p.up.IsZero() && !p.leg.Incoming { // refused, or it rang long enough
 			state, why := e.Why()
 			p.progress(id, state, why)
 			continue
