@@ -55,7 +55,9 @@ app. Received pictures work everywhere.
 > number at Twilio or VoIP.ms, whose APIs list received texts.
 > The bridge needs message redaction switched **off** at Telnyx.
 
-Everything here was tested against fake providers only, never a real one.
+Everything here was tested against pretend providers only, never a real one.
+For Telnyx the pretence is a close one ("The phone rig" at the end), and "First
+day with a real number" lists what only a real account can show.
 
 ## 1. Register the bridge
 
@@ -294,6 +296,10 @@ US carriers add about 0.0035 to 0.005 a text, Canadian ones 0.0064 to 0.0087
 at Twilio. 10DLC as a sole proprietor: 4.50 and 15 once, 2 a month. Twilio
 charges 75 for a 911 call from a number without a registered address.
 
+Telnyx bills calls by the started minute, in and out: 11 seconds cost a minute
+([support article](https://support.telnyx.com/en/articles/1130659)). Voicemail
+is a call too. A text that fails after it left Telnyx is still billed.
+
 Sources: [Telnyx messaging](https://telnyx.com/pricing/messaging),
 [SIP](https://telnyx.com/pricing/elastic-sip),
 [numbers](https://telnyx.com/pricing/numbers),
@@ -327,7 +333,12 @@ Sources: [Telnyx messaging](https://telnyx.com/pricing/messaging),
   at once. If they decline or don't answer, the call comes back to you, and
   then goes to voicemail; the caller hears a hold tone, not silence. Nothing
   changes at the phone company.
-- **Behind a home router** the bridge keeps the connection open itself. If your router has "SIP ALG", turn it off.
+- **Who is calling.** The number, or "Hidden number" when the caller hides it,
+  also when the phone company sends it along. Names that phone companies look
+  up (CNAM) aren't shown.
+- **Behind a home router** the bridge keeps the connection open itself. After a
+  router restarts, calls come in again within about 45 seconds; a call going on
+  keeps its sound, and hanging up gets through in about 10. If your router has "SIP ALG", turn it off.
 - Strangers can't ring you over the internet: anything not from the provider
   is dropped before it is read.
 
@@ -372,6 +383,8 @@ still record an incoming call you answered.
 - Sent and received texts and pictures; group texts arrive in the sender's chat with a note that others were in it.
 - A text is **never sent twice**: when the answer of a provider is lost, the
   bridge looks for the text there before it tries again. If it can't tell, it marks it as not delivered.
+- When Telnyx says a daily spending limit is reached or the account is out of
+  money, the text is marked as not delivered at once, with the reason.
 - After an outage it brings over what came in the meantime, up to
   `catchup_max_age` (`"72h"`), and says so when there may be more.
 - A text your server won't take (its sender is declined or refused by your
@@ -496,3 +509,50 @@ DATABASE_URL=postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable HCPD_SRC=../.
 provider behind a fake home router (`fakesip`) and fake texting APIs
 (`faketext`), with real sound measured at both ends. No test contacts a
 provider.
+
+### The phone rig
+
+The Go tests' pretend providers were written along with the bridge, so they
+share its misunderstandings. The rig puts other programs in Telnyx's place and
+uses the phone as a household does:
+
+```
+sudo HCPD_SRC=../../hcp-chat DATABASE_URL=postgres://… phone/rig/run.sh   # about a minute
+  --all                   every step, about eight minutes
+  --long                  a call of ten minutes, and a bridge that never comes back
+  --only 'busy|voicemail' some steps
+  --shapes                afterwards, read all the mock said with Telnyx's own Python client
+```
+
+- **Real:** hcpd, hcp-phone, the web app in Chromium with a spoken text as its
+  microphone, a home router (Linux NAT) in between.
+- **Pretend:** the phone company. Calls are [Asterisk](https://www.asterisk.org),
+  set up as Telnyx describes its SIP connections with a login: TLS, digest, SRTP,
+  G.711. Behind it are people who pick up, are busy, decline, don't answer, hang
+  up, or want keys pressed. Texts are `rig/carrier.mjs`, a server for Telnyx's
+  messaging API with signed webhooks.
+- **Nothing gets out.** It all runs in network namespaces without a way out, with
+  numbers from 555-0100 to 0199, which belong to nobody. It needs root for that.
+- **Measured:** what was said against what arrived at the other end, and what the
+  phone company would bill.
+
+It needs Ubuntu's `asterisk espeak-ng ffmpeg conntrack iptables iproute2
+postgresql-client`, Node 22, and Playwright with Chromium. `RIG_WORK` keeps the
+logs in a folder of yours, `RIG_VERBOSE=1` prints errors in full, `RIG_SIP=1`
+logs every SIP message.
+
+### First day with a real number
+
+What a pretend Telnyx can't show, most important first:
+
+1. **Does a call end when home disappears?** Call a mobile, pull the bridge
+   computer's network cable, and leave both. Asterisk ends such a call after three
+   minutes by the session timer; Telnyx doesn't document one. If it stays open,
+   the outbound voice profile's daily limit is your only guard.
+2. **Do received texts show up in its logs** without a webhook, and how fast?
+3. **Calls both ways, with sound**, from and to a mobile: that its login, SRTP
+   and number formats are as documented.
+4. **Which answer it gives** for busy, declined, no answer and a wrong number:
+   the log line "the phone company refused a call" has its words.
+5. **A hidden caller:** call from a mobile with the number withheld.
+6. A new account may only call numbers verified there, until its level is raised.
