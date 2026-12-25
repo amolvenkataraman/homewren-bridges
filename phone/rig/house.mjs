@@ -172,7 +172,7 @@ export class House {
       hcp_url: this.url + '/v1', state_dir: 'state', webhook: { listen: '127.0.0.1:8445', public_url: 'https://phone.home.test' },
       lines: [{
         id: 'home', number: NUMBER, label: 'Home', provider: 'telnyx', voicemail: { after: '4s', max: '40s', silence: '4s' },
-        sip: { server: 'sip.telnyx.test', user: 'homebirdtest', media_ranges: ['203.0.113.11/32'], ...sip }, texts: { api: 'https://api.telnyx.test/v2', poll: '2s', ...texts }, ...line,
+        sip: { server: 'sip.telnyx.test', user: 'hcptest', media_ranges: ['203.0.113.11/32'], ...sip }, texts: { api: 'https://api.telnyx.test/v2', poll: '2s', ...texts }, ...line,
       }], ...config,
     }, null, 2))
     return run(name, this.dir, join(this.bin, 'hcp-phone'), ['-config', join(dir, 'phone.json')], {
