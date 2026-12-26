@@ -1,7 +1,7 @@
 # built binaries (build with -o into a separate folder)
-/discord/hcp-discord
-/phone/hcp-phone
-/loopback/hcp-loopback
+/discord/homewren-discord
+/phone/homewren-phone
+/loopback/homewren-loopback
 /bots/lists/lists
 *.exe
 # runtime state and secrets

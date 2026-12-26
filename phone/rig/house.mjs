@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-// house.mjs: the household's side of the rig: hcpd, hcp-phone and the web
+// house.mjs: the household's side of the rig: homewren, homewren-phone and the web
 // app in Chromium, set up through the same settings and addresses a
 // household uses.
 
@@ -100,7 +100,7 @@ export class House {
     Object.assign(this, { dir, bin, tokens: {}, url: 'https://chat.home.test:8443', app: 'https://app.home.test:8080' })
     mkdirSync(join(dir, 'data'), { recursive: true })
     this.dbURL = (name) => process.env.RIG_DB.replace('NAME', name)
-    this.db = `hcp_rig_${randomUUID().slice(0, 8)}`
+    this.db = `homewren_rig_${randomUUID().slice(0, 8)}`
   }
   psql(sql, db = 'postgres') {
     return execFileSync('psql', [this.dbURL(db), '-qAtc', sql], { encoding: 'utf8' }).trim()
@@ -108,19 +108,19 @@ export class House {
   async start() {
     this.psql(`CREATE DATABASE ${this.db}`)
     this.env = {
-      DATABASE_URL: this.dbURL(this.db), HCP_DATA_DIR: join(this.dir, 'data'), HCP_DOMAIN: 'chat.home.test', HCP_LISTEN: '127.0.0.1:8443', HCP_PUBLIC_URL: this.url, HCP_WEB_URL: this.app,
-      HCP_TLS_CERT: join(this.dir, 'home.pem'), HCP_TLS_KEY: join(this.dir, 'home.key'), HCP_ALLOW_REGISTER: 'true', HCP_AUTH_BURST: '1000', HCP_MEDIA_IPS: '127.0.0.1', HCP_MEDIA_UDP: '127.0.0.1:7882', HCP_MEDIA_TCP: '127.0.0.1:7881',
-      ...(process.env.HCP_SPEECH_MODEL && { HCP_SPEECH_MODEL: process.env.HCP_SPEECH_MODEL }),
+      DATABASE_URL: this.dbURL(this.db), HOMEWREN_DATA_DIR: join(this.dir, 'data'), HOMEWREN_DOMAIN: 'chat.home.test', HOMEWREN_LISTEN: '127.0.0.1:8443', HOMEWREN_PUBLIC_URL: this.url, HOMEWREN_WEB_URL: this.app,
+      HOMEWREN_TLS_CERT: join(this.dir, 'home.pem'), HOMEWREN_TLS_KEY: join(this.dir, 'home.key'), HOMEWREN_ALLOW_REGISTER: 'true', HOMEWREN_AUTH_BURST: '1000', HOMEWREN_MEDIA_IPS: '127.0.0.1', HOMEWREN_MEDIA_UDP: '127.0.0.1:7882', HOMEWREN_MEDIA_TCP: '127.0.0.1:7881',
+      ...(process.env.HOMEWREN_SPEECH_MODEL && { HOMEWREN_SPEECH_MODEL: process.env.HOMEWREN_SPEECH_MODEL }),
     }
-    execFileSync(join(this.bin, 'hcpd'), ['-create-admin', 'meera'], { env: { ...process.env, ...this.env }, input: PW + '\n', stdio: ['pipe', 'pipe', 'pipe'] })
+    execFileSync(join(this.bin, 'homewren'), ['-create-admin', 'meera'], { env: { ...process.env, ...this.env }, input: PW + '\n', stdio: ['pipe', 'pipe', 'pipe'] })
     await this.serverUp()
     await this.serveApp()
     this.tlsFront()
   }
   async serverUp() {
-    this.server = run('hcpd', this.dir, join(this.bin, 'hcpd'), [], this.env)
-    await until('hcpd', async () => {
-      if (this.server.over !== undefined) throw new Error('hcpd stopped: ' + this.server.text.slice(-400))
+    this.server = run('homewren', this.dir, join(this.bin, 'homewren'), [], this.env)
+    await until('homewren', async () => {
+      if (this.server.over !== undefined) throw new Error('homewren stopped: ' + this.server.text.slice(-400))
       return (await fetch(this.url + '/healthz')).ok
     })
   }
@@ -169,14 +169,14 @@ export class House {
     const dir = join(this.dir, name)
     mkdirSync(dir, { recursive: true })
     writeFileSync(join(dir, 'phone.json'), JSON.stringify({
-      hcp_url: this.url + '/v1', state_dir: 'state', webhook: { listen: '127.0.0.1:8445', public_url: 'https://phone.home.test' },
+      hfcp_url: this.url + '/v1', state_dir: 'state', webhook: { listen: '127.0.0.1:8445', public_url: 'https://phone.home.test' },
       lines: [{
         id: 'home', number: NUMBER, label: 'Home', provider: 'telnyx', voicemail: { after: '4s', max: '40s', silence: '4s' },
-        sip: { server: 'sip.telnyx.test', user: 'hcptest', media_ranges: ['203.0.113.11/32'], ...sip }, texts: { api: 'https://api.telnyx.test/v2', poll: '2s', ...texts }, ...line,
+        sip: { server: 'sip.telnyx.test', user: 'hfcptest', media_ranges: ['203.0.113.11/32'], ...sip }, texts: { api: 'https://api.telnyx.test/v2', poll: '2s', ...texts }, ...line,
       }], ...config,
     }, null, 2))
-    return run(name, this.dir, join(this.bin, 'hcp-phone'), ['-config', join(dir, 'phone.json')], {
-      SSL_CERT_FILE: join(this.dir, 'ca.pem'), HCP_BRIDGE_TOKEN: b.token, HCP_PHONE_HOME_SIP_PASSWORD: 'correct horse battery', HCP_PHONE_HOME_API_KEY: this.apiKey, HCP_PHONE_HOME_WEBHOOK_KEY: this.publicKey, HCP_PHONE_WEBHOOK_SECRET: this.hookSecret, ...env,
+    return run(name, this.dir, join(this.bin, 'homewren-phone'), ['-config', join(dir, 'phone.json')], {
+      SSL_CERT_FILE: join(this.dir, 'ca.pem'), HOMEWREN_BRIDGE_TOKEN: b.token, HOMEWREN_PHONE_HOME_SIP_PASSWORD: 'correct horse battery', HOMEWREN_PHONE_HOME_API_KEY: this.apiKey, HOMEWREN_PHONE_HOME_WEBHOOK_KEY: this.publicKey, HOMEWREN_PHONE_WEBHOOK_SECRET: this.hookSecret, ...env,
     })
   }
   async close() {

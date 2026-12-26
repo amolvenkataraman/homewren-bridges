@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package state is the bridge's mapping table: which Discord channel is which
-// HCP conversation, which message is which, and which Discord user is which
+// HFCP conversation, which message is which, and which Discord user is which
 // bridged user. It lives in a JSON snapshot, written atomically, plus a
 // journal of the changes since (one JSON line each, synced), so the bridge
 // needs no database and a change costs the same however big the table is.
@@ -25,7 +25,7 @@ import (
 	"time"
 )
 
-// Portal links one Discord channel to one HCP conversation of the bridge's
+// Portal links one Discord channel to one HFCP conversation of the bridge's
 // owner: a server text channel (a group portal) or the bot's DM channel
 // with one Discord user (a direct portal).
 type Portal struct {
@@ -45,30 +45,30 @@ type Portal struct {
 	CaughtUp string `json:"caught_up,omitempty"`
 }
 
-// Message links one Discord message to one HCP message.
+// Message links one Discord message to one HFCP message.
 type Message struct {
 	Discord string `json:"discord"`
 	Channel string `json:"channel"`
-	HCP     string `json:"hcp"`
+	HFCP    string `json:"hfcp"`
 	Conv    string `json:"conv"`
 	// Author is the bridged user who sent it from Discord; empty when an
-	// HCP person sent it and the bridge posted it to Discord.
+	// HFCP person sent it and the bridge posted it to Discord.
 	Author  string   `json:"author,omitempty"`
 	Webhook bool     `json:"webhook,omitempty"` // posted through the portal's webhook
-	Reacted []string `json:"reacted,omitempty"` // emoji the bot added for HCP people
+	Reacted []string `json:"reacted,omitempty"` // emoji the bot added for HFCP people
 }
 
-// Pending is an HCP message being posted to Discord: recorded before the
+// Pending is an HFCP message being posted to Discord: recorded before the
 // post, gone once its mapping is recorded or the post fails for good. One
 // left after a crash (or a post with no answer) may have gone out, so the
 // bridge looks for it on Discord before posting again.
 type Pending struct {
-	HCP     string `json:"hcp"`
+	HFCP    string `json:"hfcp"`
 	Channel string `json:"channel"`
 	After   string `json:"after"` // a Discord id from shortly before the post: look after it
 }
 
-// User links one Discord user to their bridged HCP user.
+// User links one Discord user to their bridged HFCP user.
 type User struct {
 	Discord string `json:"discord"`
 	Addr    string `json:"addr"`
@@ -89,16 +89,16 @@ type file struct {
 	Portals  map[string]*Portal  `json:"portals"`
 	Messages map[string]*Message `json:"messages"`
 	Users    map[string]*User    `json:"users"`
-	Pending  map[string]*Pending `json:"pending,omitempty"` // by HCP message id
+	Pending  map[string]*Pending `json:"pending,omitempty"` // by HFCP message id
 }
 
 // Store is the mapping table, safe for concurrent use.
 type Store struct {
-	path  string
-	mu    sync.Mutex
-	f     file
-	byHCP map[string]string // HCP message id → Discord message id
-	byCnv map[string]string // HCP conversation id → Discord channel id
+	path   string
+	mu     sync.Mutex
+	f      file
+	byHFCP map[string]string // HFCP message id → Discord message id
+	byCnv  map[string]string // HFCP conversation id → Discord channel id
 
 	journal  *os.File // path + ".journal": changes since the snapshot
 	jsize    int64    // its length
@@ -114,7 +114,7 @@ type Store struct {
 // ErrLocked means another process (or another Store in this one) has the
 // state open: two bridges on one state file would post everything twice
 // and corrupt the journal.
-var ErrLocked = errors.New("in use by another hcp-discord")
+var ErrLocked = errors.New("in use by another homewren-discord")
 
 // change is one journal line: exactly one field is set.
 type change struct {
@@ -292,7 +292,7 @@ func (s *Store) apply(c change) {
 		for id, m := range s.f.Messages {
 			if m.Channel == c.RemovePortal {
 				delete(s.f.Messages, id)
-				delete(s.byHCP, m.HCP)
+				delete(s.byHFCP, m.HFCP)
 			}
 		}
 		for id, p := range s.f.Pending {
@@ -303,17 +303,17 @@ func (s *Store) apply(c change) {
 	case c.Message != nil:
 		m := *c.Message
 		s.f.Messages[m.Discord] = &m
-		s.byHCP[m.HCP] = m.Discord
-		delete(s.f.Pending, m.HCP)
+		s.byHFCP[m.HFCP] = m.Discord
+		delete(s.f.Pending, m.HFCP)
 	case c.Pending != nil:
 		p := *c.Pending
-		s.f.Pending[p.HCP] = &p
+		s.f.Pending[p.HFCP] = &p
 	case c.DonePending != "":
 		delete(s.f.Pending, c.DonePending)
 	case c.DeleteMessage != "":
 		if m := s.f.Messages[c.DeleteMessage]; m != nil {
 			delete(s.f.Messages, c.DeleteMessage)
-			delete(s.byHCP, m.HCP)
+			delete(s.byHFCP, m.HFCP)
 		}
 	case c.User != nil:
 		u := *c.User
@@ -393,9 +393,9 @@ func (s *Store) migrate() {
 }
 
 func (s *Store) index() {
-	s.byHCP, s.byCnv = map[string]string{}, map[string]string{}
+	s.byHFCP, s.byCnv = map[string]string{}, map[string]string{}
 	for id, m := range s.f.Messages {
-		s.byHCP[m.HCP] = id
+		s.byHFCP[m.HFCP] = id
 	}
 	for ch, p := range s.f.Portals {
 		s.byCnv[p.Conv] = ch
@@ -433,7 +433,7 @@ func (s *Store) save() error {
 	return os.Rename(tmp.Name(), s.path)
 }
 
-// Cursor is the last HCP event seq handled.
+// Cursor is the last HFCP event seq handled.
 func (s *Store) Cursor() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -507,10 +507,10 @@ func (s *Store) Message(discord string) *Message {
 	return nil
 }
 
-// MessageByHCP by HCP message id.
-func (s *Store) MessageByHCP(hcp string) *Message {
+// MessageByHFCP by HFCP message id.
+func (s *Store) MessageByHFCP(hfcp string) *Message {
 	s.mu.Lock()
-	id, ok := s.byHCP[hcp]
+	id, ok := s.byHFCP[hfcp]
 	s.mu.Unlock()
 	if !ok {
 		return nil
@@ -600,7 +600,7 @@ func (s *Store) Prune(now time.Time) (int, error) {
 			if i < MaxPerChannel && (!ok || !t.Before(cutoff)) {
 				continue
 			}
-			delete(s.byHCP, s.f.Messages[id].HCP)
+			delete(s.byHFCP, s.f.Messages[id].HFCP)
 			delete(s.f.Messages, id)
 			dropped++
 		}
@@ -620,11 +620,11 @@ func (s *Store) Prune(now time.Time) (int, error) {
 	return dropped, s.compact()
 }
 
-// Pending by HCP message id, or nil.
-func (s *Store) Pending(hcp string) *Pending {
+// Pending by HFCP message id, or nil.
+func (s *Store) Pending(hfcp string) *Pending {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if p := s.f.Pending[hcp]; p != nil {
+	if p := s.f.Pending[hfcp]; p != nil {
 		c := *p
 		return &c
 	}
@@ -640,13 +640,13 @@ func (s *Store) PutPending(p Pending) error {
 
 // DonePending forgets a post that failed for good. (Recording its mapping
 // with PutMessage forgets it too.)
-func (s *Store) DonePending(hcp string) error {
+func (s *Store) DonePending(hfcp string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.f.Pending[hcp] == nil {
+	if s.f.Pending[hfcp] == nil {
 		return nil
 	}
-	return s.commit(change{DonePending: hcp})
+	return s.commit(change{DonePending: hfcp})
 }
 
 // LastInbound returns, per channel, the newest Discord message relayed from

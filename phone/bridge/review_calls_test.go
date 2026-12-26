@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
 // Alice hangs up while the provider can't be reached, and the bridge
@@ -107,23 +107,23 @@ func TestMinutesHold(t *testing.T) {
 	r := newRig(t, "voipms", func(c *bridge.Config) { c.Lines[0].MaxMinutesPerDay = 1 })
 	r.sip.SetPhone(friend, fakesip.Phone{Code: 486})
 	k := r.place(r.alice, r.open(r.alice, friend))
-	r.alice.seen("busy", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+	r.alice.seen("busy", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 	waitFor(t, "no minutes for a busy number", func() bool { return strings.Contains(r.status(), "0 of 1 minutes out") })
 	r.sip.SetPhone(friend, fakesip.Phone{Tone: friendTone})
 	r.sip.SetPhone(stranger, fakesip.Phone{Tone: friendTone})
 	k = r.place(r.alice, r.open(r.alice, friend))
 	a := r.alice.media(k.ID, aliceTone)
 	defer a.crash()
-	r.alice.seen("an answer", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "active" })
+	r.alice.seen("an answer", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "active" })
 	// Bob's, at the same time: the whole minute is already spoken for.
 	r.alice.must("PUT", "/admin/bridges/"+r.id+"/lines/us/people/bob", map[string]any{}, nil)
 	k2 := r.place(r.bob, r.open(r.bob, stranger))
-	c := r.bob.seen("a refusal", func(c hcp.Call) bool { return c.ID == k2.ID && c.State == "ended" })
+	c := r.bob.seen("a refusal", func(c hfcp.Call) bool { return c.ID == k2.ID && c.State == "ended" })
 	if c.Remote.State != "failed" {
 		t.Errorf("%+v", c.Remote)
 	}
 	a.hangup()
-	r.alice.seen("the end", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+	r.alice.seen("the end", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 	waitFor(t, "the rest of the minute back", func() bool { return strings.Contains(r.status(), "1 of 1 minutes out") })
 }
 
@@ -144,11 +144,11 @@ func TestIncomingLimits(t *testing.T) {
 		t.Fatal(err)
 	}
 	down(t, c2)
-	r.alice.got("the call that didn't get through", func(m message) bool { return m.Type == "hcp.call" && m.From.Addr == "tel/"+stranger })
+	r.alice.got("the call that didn't get through", func(m message) bool { return m.Type == "hfcp.call" && m.From.Addr == "tel/"+stranger })
 	r.sip.SetPhone(stranger, fakesip.Phone{Tone: friendTone})
 	k := r.place(r.alice, r.open(r.alice, stranger)) // calling out still works
 	a := r.alice.media(k.ID, aliceTone)
-	r.alice.seen("an answer", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "active" })
+	r.alice.seen("an answer", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "active" })
 	a.hangup()
 	select {
 	case <-c1.Done:

@@ -19,11 +19,11 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/faketext"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/faketext"
+	"homewren-bridges/phone/hfcp"
 )
 
 // Alice owns the line; the friend is outside, on an ordinary phone.
@@ -35,7 +35,7 @@ const (
 	friendTone, aliceTone, bobTone = 700, 500, 900
 )
 
-// rig is a real hcpd, a pretend phone company behind a pretend home
+// rig is a real homewren, a pretend phone company behind a pretend home
 // router, and the bridge between them.
 type rig struct {
 	t                   *testing.T
@@ -63,7 +63,7 @@ func (s *syncBuffer) String() string { s.mu.Lock(); defer s.mu.Unlock(); return 
 
 func newRig(t *testing.T, provider string, edit func(*bridge.Config)) *rig {
 	t.Helper()
-	s := startHCPD(t)
+	s := startHomewren(t)
 	r := &rig{t: t, s: s, alice: s.login("alice", "alice-password"), logs: &syncBuffer{}}
 	r.bob, r.charlie = r.member("bob"), r.member("charlie")
 	for _, p := range []*person{r.alice, r.bob, r.charlie} {
@@ -88,7 +88,7 @@ func newRig(t *testing.T, provider string, edit func(*bridge.Config)) *rig {
 	if kind == "voipms" {
 		account = faketext.VMSUser
 	}
-	r.cfg = bridge.Config{HCPURL: s.base + "/v1", HCPToken: reg.Token, StateDir: filepath.Join(t.TempDir(), "state"), Fast: true,
+	r.cfg = bridge.Config{HFCPURL: s.base + "/v1", HFCPToken: reg.Token, StateDir: filepath.Join(t.TempDir(), "state"), Fast: true,
 		Lines: []bridge.LineConfig{{ID: "us", Number: line, Provider: provider,
 			SIP:       bridge.SIPConfig{Server: r.sip.Addr(), User: r.sip.User, Password: r.sip.Password, RootCAs: r.sip.Roots},
 			Texts:     bridge.TextConfig{Account: account, Key: faketext.Key, API: r.txt.URL, Poll: bridge.Duration(300 * time.Millisecond)},
@@ -180,9 +180,9 @@ func (r *rig) open(p *person, number string) string {
 }
 
 // placed starts a call from someone's app.
-func (r *rig) place(p *person, conv string) hcp.Call {
+func (r *rig) place(p *person, conv string) hfcp.Call {
 	r.t.Helper()
-	var out struct{ Call hcp.Call }
+	var out struct{ Call hfcp.Call }
 	p.must("POST", "/conversations/"+conv+"/call", map[string]string{"kind": "audio"}, &out)
 	return out.Call
 }
@@ -191,19 +191,19 @@ func (r *rig) place(p *person, conv string) hcp.Call {
 
 type feed struct {
 	mu     sync.Mutex
-	calls  map[string]hcp.Call
+	calls  map[string]hfcp.Call
 	order  []string
 	msgs   []message
 	status map[string]string // message id: status and reason
 }
 
 type message struct {
-	hcp.Message
-	Voicemail *hcp.Voicemail `json:"voicemail"`
+	hfcp.Message
+	Voicemail *hfcp.Voicemail `json:"voicemail"`
 }
 
 func (p *person) follow() {
-	f := &feed{calls: map[string]hcp.Call{}, status: map[string]string{}}
+	f := &feed{calls: map[string]hfcp.Call{}, status: map[string]string{}}
 	p.feed = f
 	var s struct{ Seq int64 }
 	p.must("GET", "/sync?limit=1", nil, &s)
@@ -213,7 +213,7 @@ func (p *person) follow() {
 		for after := s.Seq; ctx.Err() == nil; {
 			var r struct {
 				Next   int64
-				Events []hcp.Event
+				Events []hfcp.Event
 			}
 			if _, err := p.call("GET", fmt.Sprintf("/events?after=%d&timeout=5", after), nil, &r); err != nil {
 				time.Sleep(50 * time.Millisecond)
@@ -224,7 +224,7 @@ func (p *person) follow() {
 			for _, e := range r.Events {
 				switch {
 				case strings.HasPrefix(e.Type, "call."):
-					var c hcp.Call
+					var c hfcp.Call
 					json.Unmarshal(e.Data, &c)
 					if _, ok := f.calls[c.ID]; !ok {
 						f.order = append(f.order, c.ID)
@@ -246,9 +246,9 @@ func (p *person) follow() {
 }
 
 // seen waits for the newest call to look right.
-func (p *person) seen(what string, ok func(hcp.Call) bool) hcp.Call {
+func (p *person) seen(what string, ok func(hfcp.Call) bool) hfcp.Call {
 	p.s.t.Helper()
-	var c hcp.Call
+	var c hfcp.Call
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		p.feed.mu.Lock()
@@ -266,12 +266,12 @@ func (p *person) seen(what string, ok func(hcp.Call) bool) hcp.Call {
 	}
 }
 
-func (p *person) rung(old string) hcp.Call {
+func (p *person) rung(old string) hfcp.Call {
 	p.s.t.Helper()
-	return p.seen("a new call", func(c hcp.Call) bool { return c.ID != old && c.ID != "" && c.State == "ringing" })
+	return p.seen("a new call", func(c hfcp.Call) bool { return c.ID != old && c.ID != "" && c.State == "ringing" })
 }
 
-func (p *person) callNow(id string) hcp.Call {
+func (p *person) callNow(id string) hfcp.Call {
 	p.feed.mu.Lock()
 	defer p.feed.mu.Unlock()
 	return p.feed.calls[id]

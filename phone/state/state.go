@@ -123,7 +123,7 @@ func Open(path string) (*Store, error) {
 	}
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		lock.Close()
-		return nil, fmt.Errorf("%s is in use by another hcp-phone", path)
+		return nil, fmt.Errorf("%s is in use by another homewren-phone", path)
 	}
 	s := &Store{path: path, lock: lock, m: map[string]json.RawMessage{}}
 	b, err := os.ReadFile(path)

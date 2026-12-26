@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/faketext"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/faketext"
 )
 
 func says(text string) func(message) bool {
@@ -136,7 +136,7 @@ func TestNeverTwice(t *testing.T) {
 			once("during an outage")
 			once("and after it")
 
-			// Texts that came while the bridge was off, and while hcpd was.
+			// Texts that came while the bridge was off, and while homewren was.
 			r.stop()
 			r.txt.Receive(faketext.Message{From: friend, To: line, Text: "while you were out"})
 			r.start()

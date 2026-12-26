@@ -19,8 +19,8 @@ import (
 
 	"github.com/pion/rtp"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/hfcp"
 )
 
 // voicemail answers a call nobody took: greeting, beep, recording. The
@@ -309,17 +309,17 @@ func (b *Bridge) postVoicemail(ctx context.Context, id string) error {
 	if err != nil {
 		return err
 	}
-	f, err := b.hcp.Upload(ctx, wav, "audio/wav")
+	f, err := b.hfcp.Upload(ctx, wav, "audio/wav")
 	if err != nil {
 		return err
 	}
-	in := hcp.SendInput{Txn: "vm:" + id, Type: "msg.file", Files: []hcp.FileRef{{ID: f.ID, Name: "Voicemail " + n.At.Format("2006-01-02 15.04") + ".wav", Mime: "audio/wav"}},
-		Origin: &hcp.Origin{Net: Net, RemoteID: "vm:" + id, RemoteFrom: n.Number, Line: n.Line}, Sent: &n.At}
+	in := hfcp.SendInput{Txn: "vm:" + id, Type: "msg.file", Files: []hfcp.FileRef{{ID: f.ID, Name: "Voicemail " + n.At.Format("2006-01-02 15.04") + ".wav", Mime: "audio/wav"}},
+		Origin: &hfcp.Origin{Net: Net, RemoteID: "vm:" + id, RemoteFrom: n.Number, Line: n.Line}, Sent: &n.At}
 	if n.Call != "" {
-		in.Voicemail = &hcp.Voicemail{Call: n.Call, Seconds: int(math.Ceil(float64(len(wav)-44) / 2 / audio.Rate))}
+		in.Voicemail = &hfcp.Voicemail{Call: n.Call, Seconds: int(math.Ceil(float64(len(wav)-44) / 2 / audio.Rate))}
 	}
 	send := func() error {
-		return b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(n.Number), in, nil)
+		return b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(n.Number), in, nil)
 	}
 	err = send()
 	if b.portalGone(n.Number, err) {
@@ -328,12 +328,12 @@ func (b *Bridge) postVoicemail(ctx context.Context, id string) error {
 		}
 		err = send()
 	}
-	if in.Voicemail != nil && (hcp.IsCode(err, "bad_request") || hcp.IsCode(err, "not_found")) {
+	if in.Voicemail != nil && (hfcp.IsCode(err, "bad_request") || hfcp.IsCode(err, "not_found")) {
 		b.log.Printf("posting a voicemail without its call: %v", err)
 		in.Voicemail = nil
 		err = send()
 	}
-	if hcp.IsCode(err, "conflict.txn") { // it is there already
+	if hfcp.IsCode(err, "conflict.txn") { // it is there already
 		err = nil
 	}
 	if err == nil {

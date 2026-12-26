@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command hcp-loopback runs the reference bridge to Loop, the imaginary
+// Command homewren-loopback runs the reference bridge to Loop, the imaginary
 // network. See ../../README.md.
 //
 // Environment:
 //
-//	HCP_URL              the server's API base, such as https://chat.home.example/v1
-//	HCP_BRIDGE_TOKEN     the bridge token (hcp_bridge_…)
+//	HOMEWREN_URL              the server's API base, such as https://chat.home.example/v1
+//	HOMEWREN_BRIDGE_TOKEN     the bridge token (hfcp_bridge_…)
 //	BRIDGE_STATE_DIR     where its cursors and Loop itself are kept (default ./loopback-state)
 //	REMOTE_CONTROL_ADDR  optional loopback address for Loop's remote control (tests)
 package main
@@ -18,7 +18,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"hcp-bridges/loopback"
+	"homewren-bridges/loopback"
 )
 
 func main() {
@@ -27,8 +27,8 @@ func main() {
 		dir = "loopback-state"
 	}
 	b, err := loopback.New(loopback.Config{
-		HCPURL:      os.Getenv("HCP_URL"),
-		Token:       os.Getenv("HCP_BRIDGE_TOKEN"),
+		HFCPURL:     os.Getenv("HOMEWREN_URL"),
+		Token:       os.Getenv("HOMEWREN_BRIDGE_TOKEN"),
 		StateDir:    dir,
 		ControlAddr: os.Getenv("REMOTE_CONTROL_ADDR"),
 		Log:         log.New(os.Stderr, "loopback: ", log.LstdFlags),

@@ -16,9 +16,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
 // process is what a bridge in a process of its own is told: its config,
@@ -38,7 +38,7 @@ func bridgeProcess(path string) {
 		log.Fatal(err)
 	}
 	cfg := p.Config
-	cfg.HCPToken, cfg.Fast = p.Token, true
+	cfg.HFCPToken, cfg.Fast = p.Token, true
 	l := &cfg.Lines[0]
 	l.SIP.Password, l.Texts.Key, l.SIP.RootCAs = p.Password, p.Key, x509.NewCertPool()
 	l.SIP.RootCAs.AppendCertsFromPEM([]byte(p.CA))
@@ -51,12 +51,12 @@ func bridgeProcess(path string) {
 
 // killed runs the bridge as its own process, puts a call through it, and
 // kills it with SIGKILL while Alice and her friend talk.
-func (r *rig) killed() (*fakesip.Call, hcp.Call) {
+func (r *rig) killed() (*fakesip.Call, hfcp.Call) {
 	t := r.t
 	t.Helper()
 	r.stop()
 	l := r.cfg.Lines[0]
-	b, err := json.Marshal(process{Config: r.cfg, Token: r.cfg.HCPToken, Password: l.SIP.Password, Key: l.Texts.Key, CA: string(r.sip.PEM)})
+	b, err := json.Marshal(process{Config: r.cfg, Token: r.cfg.HFCPToken, Password: l.SIP.Password, Key: l.Texts.Key, CA: string(r.sip.PEM)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -65,7 +65,7 @@ func (r *rig) killed() (*fakesip.Call, hcp.Call) {
 		t.Fatal(err)
 	}
 	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), "HCP_PHONE_TEST_PROCESS="+path)
+	cmd.Env = append(os.Environ(), "HOMEWREN_PHONE_TEST_PROCESS="+path)
 	cmd.Stdout, cmd.Stderr = r.logs, r.logs
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -102,7 +102,7 @@ func TestKilledInACall(t *testing.T) {
 	c, k := r.killed()
 	r.start()
 	down(t, c)
-	r.alice.seen("the end", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+	r.alice.seen("the end", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 	// And it all works again.
 	r.place(r.alice, r.open(r.alice, friend))
 	r.alice.seen("an answer", state("active"))
@@ -152,7 +152,7 @@ func TestKilledWithServerUnusable(t *testing.T) {
 			c, _ := r.killed()
 			s := httptest.NewServer(answer)
 			defer s.Close()
-			r.cfg.HCPURL = s.URL + "/v1"
+			r.cfg.HFCPURL = s.URL + "/v1"
 			failed := r.run()
 			down(t, c)
 			if name == "refuses" { // nothing is left to do: it says so and stops
@@ -166,7 +166,7 @@ func TestKilledWithServerUnusable(t *testing.T) {
 	}
 }
 
-// What the bridge reads, against what a real hcpd sends while a call is on:
+// What the bridge reads, against what a real homewren sends while a call is on:
 // everything decodes, and nothing the bridge goes by is missing.
 func TestWireTypes(t *testing.T) {
 	r := newRig(t, "telnyx", nil)
@@ -175,22 +175,22 @@ func TestWireTypes(t *testing.T) {
 	k := r.place(r.alice, conv)
 	r.alice.seen("an answer", state("active"))
 	msg := r.alice.say(conv, "hello")
-	cl := &hcp.Client{Base: r.cfg.HCPURL, Token: r.cfg.HCPToken}
+	cl := &hfcp.Client{Base: r.cfg.HFCPURL, Token: r.cfg.HFCPToken}
 	ctx := t.Context()
 
 	live, err := cl.LiveCalls(ctx)
 	if err != nil || len(live) != 1 || live[0].ID != k.ID || live[0].State != "active" || live[0].Line != r.id+"/us" || live[0].StartedAt.IsZero() {
 		t.Errorf("/bridge/calls: %+v, %v", live, err)
 	}
-	var self hcp.Bridge
+	var self hfcp.Bridge
 	if err := cl.Do(ctx, "GET", "/bridge", "", nil, &self); err != nil || self.ID != r.id || self.Owner != "alice" || self.User == "" || self.Net != "tel" || len(self.Features) == 0 {
 		t.Errorf("/bridge: %+v, %v", self, err)
 	}
-	var c hcp.Conversation
+	var c hfcp.Conversation
 	if err := cl.Do(ctx, "GET", "/conversations/"+conv, "", nil, &c); err != nil || c.Type != "direct" || !c.Has("alice") || !c.Has("tel/"+friend) {
 		t.Errorf("/conversations: %+v, %v", c, err)
 	}
-	var m hcp.Message
+	var m hfcp.Message
 	if err := cl.Do(ctx, "GET", "/messages/"+msg, "", nil, &m); err != nil || m.Text() != "hello" || m.From.Addr != "alice" || m.Conv != conv {
 		t.Errorf("/messages: %+v, %v", m, err)
 	}
@@ -208,15 +208,15 @@ func TestWireTypes(t *testing.T) {
 		ok := true
 		switch {
 		case strings.HasPrefix(ev.Type, "call."):
-			var x hcp.Call
+			var x hfcp.Call
 			err = json.Unmarshal(ev.Data, &x)
 			ok = x.ID == k.ID && x.By == "alice" && x.Remote.Addr == "tel/"+friend && x.Remote.State != "" && x.Line.ID == r.id+"/us" && !x.StartedAt.IsZero()
 		case ev.Type == "msg.new":
-			var x hcp.Message
+			var x hfcp.Message
 			err = json.Unmarshal(ev.Data, &x)
 			ok = x.ID != "" && x.From.Addr != "" && x.Conv != ""
 		case ev.Type == "bridge.open":
-			var x hcp.Open
+			var x hfcp.Open
 			err = json.Unmarshal(ev.Data, &x)
 			ok = x.ID != "" && x.Target == friend && x.By == "alice"
 		default:

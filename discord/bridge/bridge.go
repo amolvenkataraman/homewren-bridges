@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package bridge relays between Discord and one HCP owner's portals (spec
+// Package bridge relays between Discord and one HFCP owner's portals (spec
 // §10): linked text channels are group portals, DMs with the bot are direct
 // portals. Discord users become bridged users discord/<id>, "Name
-// (Discord)"; HCP people reach a channel through its webhook under their
+// (Discord)"; HFCP people reach a channel through its webhook under their
 // own name, and a DM as the bot (the owner plain, anyone else labelled);
 // edits, deletes, replies, reactions and files cross both ways.
 package bridge
@@ -22,12 +22,12 @@ import (
 	"sync/atomic"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
+	"homewren-bridges/discord/state"
 )
 
-// Net is the bridge's network name in HCP.
+// Net is the bridge's network name in HFCP.
 const Net = "discord"
 
 // Features are what this bridge carries (spec §10.1). Discord has no read
@@ -43,7 +43,7 @@ type Link struct {
 
 // Config is the bridge's configuration file, plus tokens from the environment.
 type Config struct {
-	HCPURL         string   `json:"hcp_url"`         // the API base, such as https://chat.home.example/v1
+	HFCPURL        string   `json:"hfcp_url"`        // the API base, such as https://chat.home.example/v1
 	DiscordAPI     string   `json:"discord_api"`     // default https://discord.com/api/v10
 	DiscordGateway string   `json:"discord_gateway"` // default: ask Discord
 	DiscordCDN     []string `json:"discord_cdn"`     // origins files may be fetched from
@@ -51,14 +51,14 @@ type Config struct {
 	Links          []Link   `json:"links"`
 	Admins         []string `json:"admins,omitempty"` // old format: ignored (only the owner gives commands)
 	MaxFileBytes   int64    `json:"max_file_bytes"`   // per file, both ways (default 10 MiB, Discord's limit)
-	WebhookName    string   `json:"webhook_name"`     // default "HCP bridge"
+	WebhookName    string   `json:"webhook_name"`     // default "HFCP bridge"
 	// The catch-up after missed events brings over at most this much: the
 	// messages of the last CatchUpMaxAge (default 72h), at most
 	// CatchUpMaxMessages per channel (default 1000), newest kept.
 	CatchUpMaxAge      Duration `json:"catchup_max_age"`
 	CatchUpMaxMessages int      `json:"catchup_max_messages"`
 
-	HCPToken     string `json:"-"` // HCP_BRIDGE_TOKEN, or the file HCP_BRIDGE_TOKEN_FILE names
+	HFCPToken    string `json:"-"` // HOMEWREN_BRIDGE_TOKEN, or the file HOMEWREN_BRIDGE_TOKEN_FILE names
 	DiscordToken string `json:"-"` // DISCORD_BOT_TOKEN, or the file DISCORD_BOT_TOKEN_FILE names
 
 	// For tests.
@@ -67,8 +67,8 @@ type Config struct {
 }
 
 // LoadConfig reads the JSON file and the two tokens from the environment
-// (HCP_BRIDGE_TOKEN and DISCORD_BOT_TOKEN, or files named by
-// HCP_BRIDGE_TOKEN_FILE and DISCORD_BOT_TOKEN_FILE).
+// (HOMEWREN_BRIDGE_TOKEN and DISCORD_BOT_TOKEN, or files named by
+// HOMEWREN_BRIDGE_TOKEN_FILE and DISCORD_BOT_TOKEN_FILE).
 func LoadConfig(path string) (Config, error) {
 	var c Config
 	b, err := os.ReadFile(path)
@@ -91,7 +91,7 @@ func LoadConfig(path string) (Config, error) {
 			c.Links[i].Owner = ""
 		}
 	}
-	if c.HCPToken, err = secret("HCP_BRIDGE_TOKEN"); err != nil {
+	if c.HFCPToken, err = secret("HOMEWREN_BRIDGE_TOKEN"); err != nil {
 		return c, err
 	}
 	if c.DiscordToken, err = secret("DISCORD_BOT_TOKEN"); err != nil {
@@ -142,8 +142,8 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 func (d Duration) MarshalJSON() ([]byte, error) { return json.Marshal(time.Duration(d).String()) }
 
 func (c *Config) check() error {
-	if c.HCPURL == "" || c.HCPToken == "" || c.DiscordToken == "" {
-		return errors.New("hcp_url, HCP_BRIDGE_TOKEN (or HCP_BRIDGE_TOKEN_FILE) and DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE) are required")
+	if c.HFCPURL == "" || c.HFCPToken == "" || c.DiscordToken == "" {
+		return errors.New("hfcp_url, HOMEWREN_BRIDGE_TOKEN (or HOMEWREN_BRIDGE_TOKEN_FILE) and DISCORD_BOT_TOKEN (or DISCORD_BOT_TOKEN_FILE) are required")
 	}
 	if c.CatchUpMaxAge < 0 || c.CatchUpMaxMessages < 0 {
 		return errors.New("catchup_max_age and catchup_max_messages can't be negative")
@@ -161,7 +161,7 @@ func (c *Config) check() error {
 		c.MaxFileBytes = 10 << 20
 	}
 	if c.WebhookName == "" {
-		c.WebhookName = "HCP bridge"
+		c.WebhookName = "HFCP bridge"
 	}
 	if c.DiscordAPI == "" {
 		c.DiscordAPI = discordapi.DefaultAPI
@@ -175,18 +175,18 @@ func (c *Config) check() error {
 // Bridge is one running bridge.
 type Bridge struct {
 	cfg  Config
-	hcp  *hcp.Client
+	hfcp *hfcp.Client
 	dc   *discordapi.REST
 	gw   *discordapi.Gateway
 	st   *state.Store
 	log  *log.Logger
-	self hcp.Bridge
+	self hfcp.Bridge
 
 	mu       sync.Mutex
 	botID    string                        // the bot's Discord user id, from READY
 	guilds   map[string]bool               // servers the bot is in
 	channels map[string]discordapi.Channel // text channels the bot can see
-	convs    map[string]*hcp.Conversation  // HCP conversations, cached
+	convs    map[string]*hfcp.Conversation // HFCP conversations, cached
 	ready    chan struct{}
 
 	catchUpReq chan struct{} // a catch-up is wanted (after an outage)
@@ -213,16 +213,16 @@ func New(cfg Config, logger *log.Logger) (*Bridge, error) {
 	gw.URL, gw.Log, gw.MinBackoff = cfg.DiscordGateway, logger, cfg.MinBackoff
 	b := &Bridge{
 		cfg: cfg, st: st, log: logger, dc: rest, gw: gw,
-		hcp:      &hcp.Client{Base: hcp.TrimSlash(cfg.HCPURL), Token: cfg.HCPToken, HTTP: cfg.HTTP},
+		hfcp:     &hfcp.Client{Base: hfcp.TrimSlash(cfg.HFCPURL), Token: cfg.HFCPToken, HTTP: cfg.HTTP},
 		guilds:   map[string]bool{},
 		channels: map[string]discordapi.Channel{},
-		convs:    map[string]*hcp.Conversation{},
+		convs:    map[string]*hfcp.Conversation{},
 		ready:    make(chan struct{}),
 
 		catchUpReq: make(chan struct{}, 1),
 		pres:       newPresences(),
 	}
-	b.hcp.OnLost = b.presenceAgain // hcpd may have restarted, and it keeps presence in memory only
+	b.hfcp.OnLost = b.presenceAgain // homewren may have restarted, and it keeps presence in memory only
 	return b, nil
 }
 
@@ -235,7 +235,7 @@ func (b *Bridge) Gateway() *discordapi.Gateway { return b.gw }
 // State exposes the mapping table.
 func (b *Bridge) State() *state.Store { return b.st }
 
-// Run bridges until ctx ends or something fatal happens. If hcpd isn't up
+// Run bridges until ctx ends or something fatal happens. If homewren isn't up
 // yet (or answers with a server error), it waits for it, trying again with
 // backoff; a refused token or a wrong registration ends it at once.
 //
@@ -255,7 +255,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		if !transient(err) {
 			return err
 		}
-		b.log.Printf("waiting for hcpd: %v; trying again in %v", err, backoff)
+		b.log.Printf("waiting for homewren: %v; trying again in %v", err, backoff)
 		if sleepCtx(ctx, backoff) != nil {
 			return ctx.Err()
 		}
@@ -293,7 +293,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 			b.log.Printf("link %s: %v", l.Channel, err)
 		}
 	}
-	spawn(b.hcpLoop)
+	spawn(b.hfcpLoop)
 	err := <-errs
 	cancel()
 	return err
@@ -313,30 +313,30 @@ func (b *Bridge) pruneLoop(ctx context.Context) error {
 	}
 }
 
-// hello checks the bridge's registration with hcpd, declares what it
+// hello checks the bridge's registration with homewren, declares what it
 // carries and, the first time, starts the event cursor at now.
 func (b *Bridge) hello(ctx context.Context) error {
-	if err := b.hcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
-		return fmt.Errorf("hcp: %w", err)
+	if err := b.hfcp.Do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
+		return fmt.Errorf("hfcp: %w", err)
 	}
 	if b.self.Net != Net {
-		return fmt.Errorf("this HCP bridge is registered for %q, not %q", b.self.Net, Net)
+		return fmt.Errorf("this HFCP bridge is registered for %q, not %q", b.self.Net, Net)
 	}
 	if b.self.Owner == "" {
-		return errors.New("this HCP bridge has no owner yet: an admin must name one (PATCH /admin/bridges/{id} {owner})")
+		return errors.New("this HFCP bridge has no owner yet: an admin must name one (PATCH /admin/bridges/{id} {owner})")
 	}
 	// Other household members in the owner's channels are relayed under
 	// their own names (webhook usernames; a name prefix in DMs), §10.6.
-	if err := b.hcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": Features, "relays_household": true}, &b.self); err != nil {
-		return fmt.Errorf("hcp: declaring features: %w", err)
+	if err := b.hfcp.Do(ctx, "PATCH", "/bridge", "", map[string]any{"features": Features, "relays_household": true}, &b.self); err != nil {
+		return fmt.Errorf("hfcp: declaring features: %w", err)
 	}
 	if b.st.Cursor() == 0 {
 		// Start from now: the bridge relays what's new, not the past.
 		var s struct {
 			Seq int64 `json:"seq"`
 		}
-		if err := b.hcp.Do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
-			return fmt.Errorf("hcp: %w", err)
+		if err := b.hfcp.Do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
+			return fmt.Errorf("hfcp: %w", err)
 		}
 		if err := b.st.SetCursor(s.Seq); err != nil {
 			return err
@@ -363,18 +363,18 @@ func (b *Bridge) link(ctx context.Context, channel, open string) (*state.Portal,
 		return nil, errNotText
 	}
 	title := "#" + ch.Name
-	var conv hcp.Conversation
+	var conv hfcp.Conversation
 	body := map[string]any{"type": "group", "title": title, "members": []string{}, "remote_id": channel}
 	if open != "" {
 		body["open"] = open
 	}
-	err = b.hcp.Do(ctx, "POST", "/bridge/conversations", "", body, &conv)
+	err = b.hfcp.Do(ctx, "POST", "/bridge/conversations", "", body, &conv)
 	if err != nil {
 		return nil, err
 	}
 	p := state.Portal{Channel: channel, Guild: ch.GuildID, Name: ch.Name, Conv: conv.ID, Linked: discordapi.SnowflakeAt(time.Now())}
 	if wh, err := b.webhook(ctx, channel); err != nil {
-		b.log.Printf("no webhook for #%s (%v): HCP messages will be posted by the bot, prefixed with names", ch.Name, err)
+		b.log.Printf("no webhook for #%s (%v): HFCP messages will be posted by the bot, prefixed with names", ch.Name, err)
 	} else {
 		p.WebhookID, p.WebhookToken = wh.ID, wh.Token
 	}
@@ -404,15 +404,15 @@ func (b *Bridge) webhook(ctx context.Context, channel string) (discordapi.Webhoo
 func (b *Bridge) unlink(channel string) error { return b.st.RemovePortal(channel) }
 
 // conv returns a conversation, from the cache or the server.
-func (b *Bridge) conv(ctx context.Context, id string) (*hcp.Conversation, error) {
+func (b *Bridge) conv(ctx context.Context, id string) (*hfcp.Conversation, error) {
 	b.mu.Lock()
 	c := b.convs[id]
 	b.mu.Unlock()
 	if c != nil {
 		return c, nil
 	}
-	c = &hcp.Conversation{}
-	if err := b.hcp.Do(ctx, "GET", "/conversations/"+url.PathEscape(id), "", nil, c); err != nil {
+	c = &hfcp.Conversation{}
+	if err := b.hfcp.Do(ctx, "GET", "/conversations/"+url.PathEscape(id), "", nil, c); err != nil {
 		return nil, err
 	}
 	b.mu.Lock()
@@ -430,7 +430,7 @@ func (b *Bridge) forgetConv(id string) {
 // addr is the bridged user for a Discord user id (spec §10.3).
 func addr(discordID string) string { return Net + "/" + discordID }
 
-// ours reports whether an HCP address is one the bridge drives: its own
+// ours reports whether an HFCP address is one the bridge drives: its own
 // user or a bridged user of its net.
 func (b *Bridge) ours(a string) bool {
 	a = strings.ToLower(a)

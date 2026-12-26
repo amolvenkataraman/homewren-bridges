@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command hcp-phone gives an HCP server real phone numbers. See README.md.
+// Command homewren-phone gives an HFCP server real phone numbers. See README.md.
 package main
 
 import (
@@ -11,7 +11,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"hcp-bridges/phone/bridge"
+	"homewren-bridges/phone/bridge"
 )
 
 func main() {

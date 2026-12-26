@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Command fakediscord runs fake Discords (package fakediscord) as a
-// separate process, for load tests (hcp/tools/loadtest -only bridge-…). It
+// separate process, for load tests (hfcp/tools/loadtest -only bridge-…). It
 // never talks to the real Discord: each fake is a loopback server with its
 // own bot, one guild and the channels and users asked for, and a small JSON
 // control API on -listen (a loopback address) drives the Discord side:
@@ -26,8 +26,8 @@ import (
 	"sync"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/fakediscord"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/fakediscord"
 )
 
 // Remote people's names (test names are first names only).

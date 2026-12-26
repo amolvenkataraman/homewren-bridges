@@ -2,9 +2,9 @@
 
 package main
 
-// The end-to-end test runs a real hcpd (built from ../../../hcp, or
-// $HCPD_SRC) on a port in 19000–19099, against its own database, created and
-// dropped with psql. It needs DATABASE_URL, as the hcp tests do.
+// The end-to-end test runs a real homewren (built from ../../../hfcp, or
+// $HOMEWREN_SRC) on a port in 19000–19099, against its own database, created and
+// dropped with psql. It needs DATABASE_URL, as the hfcp tests do.
 
 import (
 	"bytes"
@@ -23,8 +23,8 @@ import (
 )
 
 var (
-	hcpdBin  string
-	buildErr error
+	homewrenBin string
+	buildErr    error
 )
 
 func TestMain(m *testing.M) {
@@ -32,21 +32,21 @@ func TestMain(m *testing.M) {
 		if os.Getenv("DATABASE_URL") == "" {
 			return m.Run()
 		}
-		dir, err := os.MkdirTemp("", "hcpd-bin-")
+		dir, err := os.MkdirTemp("", "homewren-bin-")
 		if err != nil {
 			buildErr = err
 			return m.Run()
 		}
 		defer os.RemoveAll(dir)
-		src := os.Getenv("HCPD_SRC")
+		src := os.Getenv("HOMEWREN_SRC")
 		if src == "" {
-			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "hcp"))
+			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "hfcp"))
 		}
-		hcpdBin = filepath.Join(dir, "hcpd")
-		cmd := exec.Command("go", "build", "-o", hcpdBin, "./cmd/hcpd")
+		homewrenBin = filepath.Join(dir, "homewren")
+		cmd := exec.Command("go", "build", "-o", homewrenBin, "./cmd/homewren")
 		cmd.Dir = src
 		if out, err := cmd.CombinedOutput(); err != nil {
-			buildErr = fmt.Errorf("building hcpd in %s: %v\n%s", src, err, out)
+			buildErr = fmt.Errorf("building homewren in %s: %v\n%s", src, err, out)
 		}
 		return m.Run()
 	}()
@@ -79,8 +79,8 @@ func port(t *testing.T) int {
 	return 0
 }
 
-// startHCPD starts hcpd with an admin account "alice" and returns its API base.
-func startHCPD(t *testing.T) string {
+// startHomewren starts homewren with an admin account "alice" and returns its API base.
+func startHomewren(t *testing.T) string {
 	t.Helper()
 	if os.Getenv("DATABASE_URL") == "" {
 		t.Skip("DATABASE_URL is not set")
@@ -91,7 +91,7 @@ func startHCPD(t *testing.T) string {
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("psql is needed to make the test database")
 	}
-	name := fmt.Sprintf("hcp_lists_e2e_%d", os.Getpid())
+	name := fmt.Sprintf("homewren_lists_e2e_%d", os.Getpid())
 	psql(t, "DROP DATABASE IF EXISTS "+name)
 	psql(t, "CREATE DATABASE "+name)
 	t.Cleanup(func() { psql(t, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
@@ -99,16 +99,16 @@ func startHCPD(t *testing.T) string {
 	u.Path = "/" + name
 	p := port(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", p)
-	env := append(os.Environ(), "DATABASE_URL="+u.String(), fmt.Sprintf("HCP_LISTEN=127.0.0.1:%d", p),
-		"HCP_DATA_DIR="+t.TempDir(), "HCP_PUBLIC_URL="+base, "HCP_CALLS=off", "HCP_ALLOW_REGISTER=true")
-	admin := exec.Command(hcpdBin, "-create-admin", "alice")
+	env := append(os.Environ(), "DATABASE_URL="+u.String(), fmt.Sprintf("HOMEWREN_LISTEN=127.0.0.1:%d", p),
+		"HOMEWREN_DATA_DIR="+t.TempDir(), "HOMEWREN_PUBLIC_URL="+base, "HOMEWREN_CALLS=off", "HOMEWREN_ALLOW_REGISTER=true")
+	admin := exec.Command(homewrenBin, "-create-admin", "alice")
 	admin.Env, admin.Stdin = env, strings.NewReader("alice-password\n")
 	if out, err := admin.CombinedOutput(); err != nil {
 		t.Fatalf("create admin: %v\n%s", err, out)
 	}
-	cmd := exec.Command(hcpdBin, "-insecure-plaintext-for-testing")
+	cmd := exec.Command(homewrenBin, "-insecure-plaintext-for-testing")
 	cmd.Env = env
-	logf, _ := os.Create(filepath.Join(t.TempDir(), "hcpd.log"))
+	logf, _ := os.Create(filepath.Join(t.TempDir(), "homewren.log"))
 	cmd.Stdout, cmd.Stderr = logf, logf
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -122,12 +122,12 @@ func startHCPD(t *testing.T) string {
 			if len(b) > 4000 {
 				b = b[len(b)-4000:]
 			}
-			t.Logf("hcpd log:\n%s", b)
+			t.Logf("homewren log:\n%s", b)
 		}
 	})
 	deadline := time.Now().Add(20 * time.Second)
 	for {
-		res, err := http.Get(base + "/.well-known/hcp")
+		res, err := http.Get(base + "/.well-known/hfcp")
 		if err == nil {
 			res.Body.Close()
 			if res.StatusCode == 200 {
@@ -135,7 +135,7 @@ func startHCPD(t *testing.T) string {
 			}
 		}
 		if time.Now().After(deadline) {
-			t.Fatalf("hcpd didn't start: %v", err)
+			t.Fatalf("homewren didn't start: %v", err)
 		}
 		time.Sleep(50 * time.Millisecond)
 	}

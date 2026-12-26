@@ -2,8 +2,8 @@
 
 package conformance
 
-// The harness: a real hcpd with its own database, the bridge under test as
-// a child process, HCP accounts driven over HTTP like apps, and a client for
+// The harness: a real homewren with its own database, the bridge under test as
+// a child process, HFCP accounts driven over HTTP like apps, and a client for
 // the bridge's remote control (the "people on the other network").
 
 import (
@@ -25,12 +25,12 @@ import (
 )
 
 var (
-	hcpdBin    string
-	bridgeCmd  []string
-	setupErr   error
-	discordBin string
-	discordErr error
-	dbSerial   int
+	homewrenBin string
+	bridgeCmd   []string
+	setupErr    error
+	discordBin  string
+	discordErr  error
+	dbSerial    int
 )
 
 func TestMain(m *testing.M) {
@@ -38,20 +38,20 @@ func TestMain(m *testing.M) {
 		if os.Getenv("DATABASE_URL") == "" {
 			return m.Run()
 		}
-		dir, err := os.MkdirTemp("", "hcp-conformance-")
+		dir, err := os.MkdirTemp("", "homewren-conformance-")
 		if err != nil {
 			setupErr = err
 			return m.Run()
 		}
 		defer os.RemoveAll(dir)
-		hcpdBin = os.Getenv("HCPD_BIN")
-		if hcpdBin == "" {
-			src := os.Getenv("HCPD_SRC")
+		homewrenBin = os.Getenv("HOMEWREN_BIN")
+		if homewrenBin == "" {
+			src := os.Getenv("HOMEWREN_SRC")
 			if src == "" {
-				src, _ = filepath.Abs(filepath.Join("..", "..", "hcp"))
+				src, _ = filepath.Abs(filepath.Join("..", "..", "hfcp"))
 			}
-			hcpdBin = filepath.Join(dir, "hcpd")
-			if setupErr = goBuild(src, "./cmd/hcpd", hcpdBin); setupErr != nil {
+			homewrenBin = filepath.Join(dir, "homewren")
+			if setupErr = goBuild(src, "./cmd/homewren", homewrenBin); setupErr != nil {
 				return m.Run()
 			}
 		}
@@ -60,15 +60,15 @@ func TestMain(m *testing.M) {
 		} else {
 			// The reference bridge, by default.
 			src, _ := filepath.Abs(filepath.Join("..", "loopback"))
-			bin := filepath.Join(dir, "hcp-loopback")
-			if setupErr = goBuild(src, "./cmd/hcp-loopback", bin); setupErr != nil {
+			bin := filepath.Join(dir, "homewren-loopback")
+			if setupErr = goBuild(src, "./cmd/homewren-loopback", bin); setupErr != nil {
 				return m.Run()
 			}
 			bridgeCmd = []string{bin}
 			// And the Discord bridge's adapter, for TestConformanceDiscord.
 			src, _ = filepath.Abs(filepath.Join("..", "discord"))
-			discordBin = filepath.Join(dir, "hcp-discord-conformance")
-			discordErr = goBuild(src, "./cmd/hcp-discord-conformance", discordBin)
+			discordBin = filepath.Join(dir, "homewren-discord-conformance")
+			discordErr = goBuild(src, "./cmd/homewren-discord-conformance", discordBin)
 		}
 		return m.Run()
 	}()
@@ -184,12 +184,12 @@ func waitHTTP(t *testing.T, what, u string, p *proc) {
 	}
 }
 
-// startHCPD runs hcpd with an admin, Alice, and a deliberately small
+// startHomewren runs homewren with an admin, Alice, and a deliberately small
 // per-bridge rate limit, so every bridge meets rate_limited.
-func startHCPD(t *testing.T) string {
+func startHomewren(t *testing.T) string {
 	t.Helper()
 	dbSerial++
-	name := fmt.Sprintf("hcp_conformance_%d_%d", os.Getpid(), dbSerial)
+	name := fmt.Sprintf("homewren_conformance_%d_%d", os.Getpid(), dbSerial)
 	psql(t, "DROP DATABASE IF EXISTS "+name)
 	psql(t, "CREATE DATABASE "+name)
 	t.Cleanup(func() { psql(t, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
@@ -197,33 +197,33 @@ func startHCPD(t *testing.T) string {
 	u.Path = "/" + name
 	p := port(t)
 	base := fmt.Sprintf("http://127.0.0.1:%d", p)
-	environ := append(os.Environ(), "DATABASE_URL="+u.String(), fmt.Sprintf("HCP_LISTEN=127.0.0.1:%d", p),
-		"HCP_DATA_DIR="+t.TempDir(), "HCP_PUBLIC_URL="+base, "HCP_CALLS=off", "HCP_ALLOW_REGISTER=true",
-		"HCP_BRIDGE_BURST="+env("CONFORMANCE_BRIDGE_BURST", "40"), "HCP_BRIDGE_RATE="+env("CONFORMANCE_BRIDGE_RATE", "20"))
-	admin := exec.Command(hcpdBin, "-create-admin", "alice")
+	environ := append(os.Environ(), "DATABASE_URL="+u.String(), fmt.Sprintf("HOMEWREN_LISTEN=127.0.0.1:%d", p),
+		"HOMEWREN_DATA_DIR="+t.TempDir(), "HOMEWREN_PUBLIC_URL="+base, "HOMEWREN_CALLS=off", "HOMEWREN_ALLOW_REGISTER=true",
+		"HOMEWREN_BRIDGE_BURST="+env("CONFORMANCE_BRIDGE_BURST", "40"), "HOMEWREN_BRIDGE_RATE="+env("CONFORMANCE_BRIDGE_RATE", "20"))
+	admin := exec.Command(homewrenBin, "-create-admin", "alice")
 	admin.Env, admin.Stdin = environ, strings.NewReader("alice-password\n")
 	if out, err := admin.CombinedOutput(); err != nil {
 		t.Fatalf("create admin: %v\n%s", err, out)
 	}
-	h := start(t, t.TempDir(), "hcpd", []string{hcpdBin, "-insecure-plaintext-for-testing"}, environ)
+	h := start(t, t.TempDir(), "homewren", []string{homewrenBin, "-insecure-plaintext-for-testing"}, environ)
 	t.Cleanup(func() {
 		h.kill()
 		if t.Failed() {
-			t.Logf("hcpd log:\n%s", h.tail())
+			t.Logf("homewren log:\n%s", h.tail())
 		}
 	})
-	waitHTTP(t, "hcpd", base+"/.well-known/hcp", h)
+	waitHTTP(t, "homewren", base+"/.well-known/hfcp", h)
 	return base + "/v1"
 }
 
-// --- HCP accounts ---
+// --- HFCP accounts ---
 
 type person struct {
 	t     *testing.T
 	base  string
 	addr  string
 	token string
-	actAs string // HCP-Act-As, for a bridge token
+	actAs string // HFCP-Act-As, for a bridge token
 }
 
 func login(t *testing.T, base, user, password string) *person {
@@ -265,7 +265,7 @@ func (p *person) once(method, path string, in any) (int, []byte, time.Duration, 
 		req.Header.Set("Authorization", "Bearer "+p.token)
 	}
 	if p.actAs != "" {
-		req.Header.Set("HCP-Act-As", p.actAs)
+		req.Header.Set("HFCP-Act-As", p.actAs)
 	}
 	if in != nil {
 		req.Header.Set("Content-Type", "application/json")

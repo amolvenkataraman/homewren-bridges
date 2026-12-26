@@ -9,8 +9,8 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/fakediscord"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/fakediscord"
 )
 
 func next(t *testing.T, g *discordapi.Gateway, typ string) discordapi.Dispatch {
@@ -147,7 +147,7 @@ func TestRESTRateLimitAndFiles(t *testing.T) {
 	ch := f.AddChannel("general")
 	rest := &discordapi.REST{Base: f.API(), Token: f.Token}
 	ctx := context.Background()
-	wh, err := rest.CreateWebhook(ctx, ch.ID, "HCP bridge")
+	wh, err := rest.CreateWebhook(ctx, ch.ID, "HFCP bridge")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -291,7 +291,7 @@ func TestNonce(t *testing.T) {
 	if m := post("after a 500", "n3", true); m.Content != "after a 500" {
 		t.Fatalf("%+v", m)
 	}
-	wh, err := rest.CreateWebhook(ctx, ch.ID, "HCP bridge")
+	wh, err := rest.CreateWebhook(ctx, ch.ID, "HFCP bridge")
 	if err != nil {
 		t.Fatal(err)
 	}

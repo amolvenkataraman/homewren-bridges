@@ -1,3 +1,3 @@
-module hcp-bridges/bots/lists
+module homewren-bridges/bots/lists
 
 go 1.26

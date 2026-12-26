@@ -214,7 +214,7 @@ type Webhook struct {
 }
 
 // AllowedMentions limits who a message pings. The bridge pings nobody:
-// HCP text such as "@everyone" must not page a whole Discord server.
+// HFCP text such as "@everyone" must not page a whole Discord server.
 type AllowedMentions struct {
 	Parse []string `json:"parse"`
 }

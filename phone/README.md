@@ -1,9 +1,9 @@
-# hcp-phone: real phone numbers for HCP
+# homewren-phone: real phone numbers for HFCP
 
 Calls and texts on a real Canadian or US number, in the same apps as the
 rest of the household chat. The number lives at a phone company you choose
 (Telnyx, Twilio, VoIP.ms, or any SIP provider for calls only), and this
-bridge connects it to your HCP server through the Bridges profile (spec §10,
+bridge connects it to your HFCP server through the Bridges profile (spec §10,
 calls in §10.11).
 
 - Each phone number you talk to is one chat: texts, pictures, calls, missed
@@ -62,8 +62,8 @@ day with a real number" lists what only a real account can show.
 ## 1. Register the bridge
 
 In the web app: *Settings › Bridges › Add a bridge › Phone number*, choose
-the provider, and keep the token it shows once (`HCP_BRIDGE_TOKEN`). Then an
-**admin**, under *Admin › Bridges*, approves it (these companies are on HCP's
+the provider, and keep the token it shows once (`HOMEWREN_BRIDGE_TOKEN`). Then an
+**admin**, under *Admin › Bridges*, approves it (these companies are on HFCP's
 refused list, so a bridge made by someone who isn't an admin waits for that)
 and turns on *Carries calls*. Until then only texts work.
 
@@ -77,7 +77,7 @@ Or by API: `POST /v1/me/bridges` with `{"net": "tel", "name": "Phone",
 
 ```json
 {
-  "hcp_url": "https://chat.home.example/v1",
+  "hfcp_url": "https://chat.home.example/v1",
   "state_dir": "phone-state",
   "lines": [{
     "id": "home",
@@ -94,16 +94,16 @@ file; setting both is an error). `HOME` below is the line's `id` in capitals:
 
 | Name | What |
 | --- | --- |
-| `HCP_BRIDGE_TOKEN` | the bridge's token |
-| `HCP_PHONE_HOME_SIP_PASSWORD` | the SIP password |
-| `HCP_PHONE_HOME_API_KEY` | for texts: Telnyx API key, Twilio API key secret (or auth token), VoIP.ms API password |
-| `HCP_PHONE_HOME_WEBHOOK_KEY` | webhooks only: Telnyx public key, Twilio auth token |
-| `HCP_PHONE_WEBHOOK_SECRET` | webhooks only: 20 or more random characters |
+| `HOMEWREN_BRIDGE_TOKEN` | the bridge's token |
+| `HOMEWREN_PHONE_HOME_SIP_PASSWORD` | the SIP password |
+| `HOMEWREN_PHONE_HOME_API_KEY` | for texts: Telnyx API key, Twilio API key secret (or auth token), VoIP.ms API password |
+| `HOMEWREN_PHONE_HOME_WEBHOOK_KEY` | webhooks only: Telnyx public key, Twilio auth token |
+| `HOMEWREN_PHONE_WEBHOOK_SECRET` | webhooks only: 20 or more random characters |
 
 ```
-CGO_ENABLED=0 go build -o hcp-phone ./cmd/hcp-phone
-HCP_BRIDGE_TOKEN=… ./hcp-phone -check -config phone.json
-HCP_BRIDGE_TOKEN=… ./hcp-phone -config phone.json
+CGO_ENABLED=0 go build -o homewren-phone ./cmd/homewren-phone
+HOMEWREN_BRIDGE_TOKEN=… ./homewren-phone -check -config phone.json
+HOMEWREN_BRIDGE_TOKEN=… ./homewren-phone -config phone.json
 ```
 
 All settings of a line, with their defaults:
@@ -143,7 +143,7 @@ numbers at internet providers, so move those logins first.
 
 1. Buy a number, or start a port (*Numbers*).
 2. *Voice › SIP Trunking*: make a **Credentials** connection. Its username
-   goes in `sip.user`, its password in `HCP_PHONE_HOME_SIP_PASSWORD`.
+   goes in `sip.user`, its password in `HOMEWREN_PHONE_HOME_SIP_PASSWORD`.
 3. In the connection: **Encrypted media: SRTP**. Inbound number formats:
    **+E.164** for both the called and the calling number. Codecs: G.711U and
    G.711A.
@@ -152,7 +152,7 @@ numbers at internet providers, so move those logins first.
 5. Give the number to the connection. In Canada `"sip": {"server":
    "sip.telnyx.ca"}` is closer.
 6. Texts: make a **Messaging Profile**, give the number to it, and make an
-   API key for `HCP_PHONE_HOME_API_KEY`. Leave message redaction off. The
+   API key for `HOMEWREN_PHONE_HOME_API_KEY`. Leave message redaction off. The
    delivery log only fills when the profile has a webhook URL: use a host name
    **you own** (it doesn't have to answer), never someone else's.
 7. To text US numbers, register for 10DLC (below).
@@ -180,7 +180,7 @@ Elastic SIP Trunks need an open port for incoming calls. So:
    ```
 5. Under *Voice geographic permissions* leave only Canada and the US.
 6. Texts: make an API key. `texts.account` is the account's `AC…`, `key_id`
-   the key's `SK…`, and its secret is `HCP_PHONE_HOME_API_KEY`. With a
+   the key's `SK…`, and its secret is `HOMEWREN_PHONE_HOME_API_KEY`. With a
    Messaging Service (10DLC) put its `MG…` in `messaging_service`.
 
 ```json
@@ -213,7 +213,7 @@ These steps come from other people's projects, not VoIP.ms's own pages.
    G.711A only.
 3. Route the number to that sub account, and turn on **SMS/MMS** for it.
 4. *Main Menu › SOAP and REST/JSON API*: set an API password
-   (`HCP_PHONE_HOME_API_KEY`), enable the API, and **allow your home's
+   (`HOMEWREN_PHONE_HOME_API_KEY`), enable the API, and **allow your home's
    public IP address**. If that address changes, texts stop until you change
    it there. `texts.account` is the e-mail address you log in with.
 5. The API sends 100 texts a day unless you ask them for more.
@@ -409,7 +409,7 @@ pictures. It means one address reachable from the internet:
 "webhook": {"listen": "127.0.0.1:8099", "public_url": "https://phone.home.example"}
 ```
 
-At the provider, set `https://phone.home.example/hook/<HCP_PHONE_WEBHOOK_SECRET>/home`.
+At the provider, set `https://phone.home.example/hook/<HOMEWREN_PHONE_WEBHOOK_SECRET>/home`.
 In your reverse proxy pass on **only** `/hook/` (and `/file/` for pictures),
 keep these paths out of the access log, and for Telnyx allow only
 `192.76.120.192/27`. Telnyx and Twilio sign their requests and the bridge
@@ -427,44 +427,44 @@ provider either way; the rest of the phone network is not encrypted.
 
 ## Running in production
 
-One instance per owner, as a systemd template unit: `hcp-phone@alice` reads
-`/etc/hcp-phone/alice.json` and keeps its state in `/var/lib/hcp-phone/alice/`.
+One instance per owner, as a systemd template unit: `homewren-phone@alice` reads
+`/etc/homewren-phone/alice.json` and keeps its state in `/var/lib/homewren-phone/alice/`.
 With the config's `state_dir` set to that folder:
 
 ```
-useradd --system --home-dir /var/lib/hcp-phone --shell /usr/sbin/nologin hcp-phone
-install -o root -g root -m 0755 hcp-phone /usr/local/bin/hcp-phone
-install -d -o root -g root -m 0755 /etc/hcp-phone
+useradd --system --home-dir /var/lib/homewren-phone --shell /usr/sbin/nologin homewren-phone
+install -o root -g root -m 0755 homewren-phone /usr/local/bin/homewren-phone
+install -d -o root -g root -m 0755 /etc/homewren-phone
 # the secrets, root-only: systemd hands them to the service
-install -m 0600 /dev/stdin /etc/hcp-phone/alice.hcp-token      # paste, then Ctrl-D
-install -m 0600 /dev/stdin /etc/hcp-phone/alice.sip-password
-install -m 0600 /dev/stdin /etc/hcp-phone/alice.api-key
+install -m 0600 /dev/stdin /etc/homewren-phone/alice.hfcp-token      # paste, then Ctrl-D
+install -m 0600 /dev/stdin /etc/homewren-phone/alice.sip-password
+install -m 0600 /dev/stdin /etc/homewren-phone/alice.api-key
 ```
 
-`/etc/systemd/system/hcp-phone@.service` (the line's id here is `home`):
+`/etc/systemd/system/homewren-phone@.service` (the line's id here is `home`):
 
 ```ini
 [Unit]
-Description=HCP phone bridge for %i
-Wants=network-online.target hcpd.service
-After=network-online.target hcpd.service
+Description=HFCP phone bridge for %i
+Wants=network-online.target homewren.service
+After=network-online.target homewren.service
 
 [Service]
 Type=simple
-User=hcp-phone
-Group=hcp-phone
-ExecStart=/usr/local/bin/hcp-phone -config /etc/hcp-phone/%i.json
+User=homewren-phone
+Group=homewren-phone
+ExecStart=/usr/local/bin/homewren-phone -config /etc/homewren-phone/%i.json
 Restart=always
 RestartSec=5
-LoadCredential=hcp-token:/etc/hcp-phone/%i.hcp-token
-LoadCredential=sip-password:/etc/hcp-phone/%i.sip-password
-LoadCredential=api-key:/etc/hcp-phone/%i.api-key
-Environment=HCP_BRIDGE_TOKEN_FILE=%d/hcp-token
-Environment=HCP_PHONE_HOME_SIP_PASSWORD_FILE=%d/sip-password
-Environment=HCP_PHONE_HOME_API_KEY_FILE=%d/api-key
-StateDirectory=hcp-phone/%i
+LoadCredential=hfcp-token:/etc/homewren-phone/%i.hfcp-token
+LoadCredential=sip-password:/etc/homewren-phone/%i.sip-password
+LoadCredential=api-key:/etc/homewren-phone/%i.api-key
+Environment=HOMEWREN_BRIDGE_TOKEN_FILE=%d/hfcp-token
+Environment=HOMEWREN_PHONE_HOME_SIP_PASSWORD_FILE=%d/sip-password
+Environment=HOMEWREN_PHONE_HOME_API_KEY_FILE=%d/api-key
+StateDirectory=homewren-phone/%i
 StateDirectoryMode=0700
-WorkingDirectory=/var/lib/hcp-phone/%i
+WorkingDirectory=/var/lib/homewren-phone/%i
 UMask=077
 NoNewPrivileges=yes
 CapabilityBoundingSet=
@@ -488,7 +488,7 @@ WantedBy=multi-user.target
 ```
 
 A second bridge on the same state stops at once (it holds a lock). When the
-HCP server is down, texts wait at the provider or in `state_dir`, and callers
+HFCP server is down, texts wait at the provider or in `state_dir`, and callers
 get voicemail. Back up `state_dir` with the server: it is what prevents a
 text from being sent twice.
 
@@ -502,10 +502,10 @@ provider.
 ## Tests
 
 ```
-DATABASE_URL=postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable HCPD_SRC=../../hcp go test ./...
+DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable HOMEWREN_SRC=../../hfcp go test ./...
 ```
 
-`bridge` runs a real `hcpd` with its own database, the bridge, a fake SIP
+`bridge` runs a real `homewren` with its own database, the bridge, a fake SIP
 provider behind a fake home router (`fakesip`) and fake texting APIs
 (`faketext`), with real sound measured at both ends. No test contacts a
 provider.
@@ -517,14 +517,14 @@ share its misunderstandings. The rig puts other programs in Telnyx's place and
 uses the phone as a household does:
 
 ```
-sudo HCPD_SRC=../../hcp-chat DATABASE_URL=postgres://… phone/rig/run.sh   # about a minute
+sudo HOMEWREN_SRC=../../homewren DATABASE_URL=postgres://… phone/rig/run.sh   # about a minute
   --all                   every step, about eight minutes
   --long                  a call of ten minutes, and a bridge that never comes back
   --only 'busy|voicemail' some steps
   --shapes                afterwards, read all the mock said with Telnyx's own Python client
 ```
 
-- **Real:** hcpd, hcp-phone, the web app in Chromium with a spoken text as its
+- **Real:** homewren, homewren-phone, the web app in Chromium with a spoken text as its
   microphone, a home router (Linux NAT) in between.
 - **Pretend:** the phone company. Calls are [Asterisk](https://www.asterisk.org),
   set up as Telnyx describes its SIP connections with a login: TLS, digest, SRTP,

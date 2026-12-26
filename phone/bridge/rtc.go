@@ -17,10 +17,10 @@ import (
 	"github.com/pion/rtp"
 	"github.com/pion/webrtc/v4"
 
-	"hcp-bridges/phone/audio"
+	"homewren-bridges/phone/audio"
 )
 
-// endpoint is the bridge's end of one HCP call: a WebSocket for signalling
+// endpoint is the bridge's end of one HFCP call: a WebSocket for signalling
 // and a WebRTC connection to the server, which is the only thing it ever
 // talks to (no STUN, no TURN). It speaks G.711 like the phone network, so
 // audio passes through untouched.
@@ -164,7 +164,7 @@ func (e *endpoint) session(sid string) (again, reset bool) {
 	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
 	dctx, dcancel := context.WithTimeout(ctx, 10*time.Second)
-	ws, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(e.b.hcp.Base, "http")+"/ws", &websocket.DialOptions{HTTPClient: e.b.wsHTTP})
+	ws, _, err := websocket.Dial(dctx, "ws"+strings.TrimPrefix(e.b.hfcp.Base, "http")+"/ws", &websocket.DialOptions{HTTPClient: e.b.wsHTTP})
 	dcancel()
 	if err != nil {
 		return true, false
@@ -177,7 +177,7 @@ func (e *endpoint) session(sid string) (again, reset bool) {
 		defer stop()
 		return ws.Write(c, websocket.MessageText, b)
 	}
-	send(map[string]string{"op": "auth", "token": e.b.cfg.HCPToken})
+	send(map[string]string{"op": "auth", "token": e.b.cfg.HFCPToken})
 	defer e.lost()
 	if send(map[string]any{"op": "call.join", "call": e.call, "sid": sid, "codec": e.codec.String(), "notices": []string{"recording"}}) != nil {
 		return true, false

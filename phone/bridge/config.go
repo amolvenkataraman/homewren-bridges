@@ -18,24 +18,24 @@ import (
 	"strings"
 	"time"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/numbers"
-	"hcp-bridges/phone/sipline"
-	"hcp-bridges/phone/texts"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/numbers"
+	"homewren-bridges/phone/sipline"
+	"homewren-bridges/phone/texts"
 )
 
 // Config is the bridge's configuration file. Passwords and keys never go in
 // it: they come from the environment, or files it names (see secret).
 type Config struct {
-	HCPURL   string       `json:"hcp_url"`   // the API base, such as https://chat.home.example/v1
+	HFCPURL  string       `json:"hfcp_url"`  // the API base, such as https://chat.home.example/v1
 	StateDir string       `json:"state_dir"` // what the bridge remembers, and voicemail on its way to the server
 	Lines    []LineConfig `json:"lines"`
 	Webhook  Webhook      `json:"webhook"`
 	// After an outage texts are brought over from at most this far back.
 	CatchUpMaxAge Duration `json:"catchup_max_age"` // 72h
 
-	HCPToken      string `json:"-"` // HCP_BRIDGE_TOKEN
-	WebhookSecret string `json:"-"` // HCP_PHONE_WEBHOOK_SECRET
+	HFCPToken     string `json:"-"` // HOMEWREN_BRIDGE_TOKEN
+	WebhookSecret string `json:"-"` // HOMEWREN_PHONE_WEBHOOK_SECRET
 
 	HTTP *http.Client `json:"-"` // tests
 	Fast bool         `json:"-"` // tests: short waits between tries
@@ -89,7 +89,7 @@ type SIPConfig struct {
 	CertFile         string   `json:"cert_file"`
 	KeyFile          string   `json:"key_file"`
 
-	Password string         `json:"-"` // HCP_PHONE_<LINE>_SIP_PASSWORD
+	Password string         `json:"-"` // HOMEWREN_PHONE_<LINE>_SIP_PASSWORD
 	RootCAs  *x509.CertPool `json:"-"` // tests
 }
 
@@ -102,8 +102,8 @@ type TextConfig struct {
 	Poll    Duration `json:"poll"` // how often to ask for new texts; 0 the provider's default
 	API     string   `json:"api"`  // another base address (tests)
 
-	Key        string `json:"-"` // HCP_PHONE_<LINE>_API_KEY: Telnyx API key, Twilio secret, VoIP.ms API password
-	WebhookKey string `json:"-"` // HCP_PHONE_<LINE>_WEBHOOK_KEY: Telnyx public key, Twilio auth token
+	Key        string `json:"-"` // HOMEWREN_PHONE_<LINE>_API_KEY: Telnyx API key, Twilio secret, VoIP.ms API password
+	WebhookKey string `json:"-"` // HOMEWREN_PHONE_<LINE>_WEBHOOK_KEY: Telnyx public key, Twilio auth token
 }
 
 // Cost is what a minute costs, for the estimate people see.
@@ -204,11 +204,11 @@ func LoadConfig(path string) (Config, error) {
 			*to, err = secret(name)
 		}
 	}
-	get("HCP_BRIDGE_TOKEN", &c.HCPToken)
-	get("HCP_PHONE_WEBHOOK_SECRET", &c.WebhookSecret)
+	get("HOMEWREN_BRIDGE_TOKEN", &c.HFCPToken)
+	get("HOMEWREN_PHONE_WEBHOOK_SECRET", &c.WebhookSecret)
 	for i := range c.Lines {
 		l := &c.Lines[i]
-		p := "HCP_PHONE_" + strings.ToUpper(l.ID)
+		p := "HOMEWREN_PHONE_" + strings.ToUpper(l.ID)
 		get(p+"_SIP_PASSWORD", &l.SIP.Password)
 		get(p+"_API_KEY", &l.Texts.Key)
 		get(p+"_WEBHOOK_KEY", &l.Texts.WebhookKey)
@@ -234,8 +234,8 @@ func orDur(p *Duration, d time.Duration) {
 }
 
 func (c *Config) check() error {
-	if c.HCPURL == "" || c.HCPToken == "" {
-		return errors.New("hcp_url and HCP_BRIDGE_TOKEN (or HCP_BRIDGE_TOKEN_FILE) are required")
+	if c.HFCPURL == "" || c.HFCPToken == "" {
+		return errors.New("hfcp_url and HOMEWREN_BRIDGE_TOKEN (or HOMEWREN_BRIDGE_TOKEN_FILE) are required")
 	}
 	if len(c.Lines) == 0 {
 		return errors.New("lines: at least one phone number is needed")
@@ -246,7 +246,7 @@ func (c *Config) check() error {
 	}
 	if c.Webhook.Listen != "" {
 		if len(c.WebhookSecret) < 20 {
-			return errors.New("webhook: HCP_PHONE_WEBHOOK_SECRET (20 characters or more, part of the address) is required")
+			return errors.New("webhook: HOMEWREN_PHONE_WEBHOOK_SECRET (20 characters or more, part of the address) is required")
 		}
 		if u, err := url.Parse(c.Webhook.PublicURL); err != nil || u.Scheme != "https" && !c.Fast {
 			return errors.New("webhook: public_url is the https address that reaches listen")
@@ -307,7 +307,7 @@ func (c *Config) check() error {
 			}
 			orDur(&l.SIP.Expires, p.expires)
 			if !p.trunk && (l.SIP.User == "" || l.SIP.Password == "") {
-				return fmt.Errorf("line %s: sip.user and HCP_PHONE_%s_SIP_PASSWORD (or …_FILE) are required", l.ID, strings.ToUpper(l.ID))
+				return fmt.Errorf("line %s: sip.user and HOMEWREN_PHONE_%s_SIP_PASSWORD (or …_FILE) are required", l.ID, strings.ToUpper(l.ID))
 			}
 			if p.trunk && l.SIP.Listen != "" && len(l.SIP.AllowFrom) == 0 {
 				return fmt.Errorf("line %s: sip.listen needs sip.allow_from: the provider's addresses", l.ID)
@@ -321,13 +321,13 @@ func (c *Config) check() error {
 		}
 		if !l.Texts.Off {
 			if l.Texts.Key == "" {
-				return fmt.Errorf("line %s: HCP_PHONE_%s_API_KEY (or …_FILE) is required for texts; \"texts\": {\"off\": true} goes without", l.ID, strings.ToUpper(l.ID))
+				return fmt.Errorf("line %s: HOMEWREN_PHONE_%s_API_KEY (or …_FILE) is required for texts; \"texts\": {\"off\": true} goes without", l.ID, strings.ToUpper(l.ID))
 			}
 			if l.Provider != "telnyx" && l.Texts.Account == "" {
 				return fmt.Errorf("line %s: texts.account is required for %s", l.ID, l.Provider)
 			}
 			if c.Webhook.Listen != "" && l.Provider != "voipms" && l.Texts.WebhookKey == "" {
-				return fmt.Errorf("line %s: HCP_PHONE_%s_WEBHOOK_KEY (or …_FILE) is required to check webhooks", l.ID, strings.ToUpper(l.ID))
+				return fmt.Errorf("line %s: HOMEWREN_PHONE_%s_WEBHOOK_KEY (or …_FILE) is required to check webhooks", l.ID, strings.ToUpper(l.ID))
 			}
 		}
 	}

@@ -26,8 +26,8 @@ func TestMigrateVersion1(t *testing.T) {
    "conv": "c_0001", "owner": "dave", "webhook_id": "333333333333333333", "webhook_token": "made-up-webhook-token"}
  },
  "messages": {
-  "444444444444444444": {"discord": "444444444444444444", "channel": "111111111111111111", "hcp": "m_0001", "conv": "c_0001", "author": "dc.555555555555555555"},
-  "666666666666666666": {"discord": "666666666666666666", "channel": "111111111111111111", "hcp": "m_0002", "conv": "c_0001", "webhook": true, "reacted": ["👍"]}
+  "444444444444444444": {"discord": "444444444444444444", "channel": "111111111111111111", "hfcp": "m_0001", "conv": "c_0001", "author": "dc.555555555555555555"},
+  "666666666666666666": {"discord": "666666666666666666", "channel": "111111111111111111", "hfcp": "m_0002", "conv": "c_0001", "webhook": true, "reacted": ["👍"]}
  },
  "users": {
   "555555555555555555": {"discord": "555555555555555555", "addr": "dc.555555555555555555", "name": "Charlie (Discord)", "avatar": "abc"}
@@ -57,10 +57,10 @@ func TestMigrateVersion1(t *testing.T) {
 			t.Errorf("user %+v", u)
 		}
 		defer s.Close()
-		if m := s.Message("444444444444444444"); m == nil || m.Author != "discord/555555555555555555" || m.HCP != "m_0001" {
+		if m := s.Message("444444444444444444"); m == nil || m.Author != "discord/555555555555555555" || m.HFCP != "m_0001" {
 			t.Errorf("message %+v", m)
 		}
-		if m := s.MessageByHCP("m_0002"); m == nil || !m.Webhook || m.Author != "" || len(m.Reacted) != 1 {
+		if m := s.MessageByHFCP("m_0002"); m == nil || !m.Webhook || m.Author != "" || len(m.Reacted) != 1 {
 			t.Errorf("household message %+v", m)
 		}
 		b, _ := os.ReadFile(path)
@@ -100,9 +100,9 @@ func TestJournal(t *testing.T) {
 	must(s.PutPortal(Portal{Channel: "1", Conv: "c_1", Name: "general"}))
 	must(s.PutPortal(Portal{Channel: "2", Conv: "c_2", Name: "games"}))
 	must(s.PutUser(User{Discord: "9", Addr: "discord/9", Name: "Judy (Discord)"}))
-	must(s.PutMessage(Message{Discord: "10", Channel: "1", HCP: "m_10", Conv: "c_1", Author: "discord/9"}))
-	must(s.PutMessage(Message{Discord: "11", Channel: "1", HCP: "m_11", Conv: "c_1", Reacted: []string{"👍"}}))
-	must(s.PutMessage(Message{Discord: "20", Channel: "2", HCP: "m_20", Conv: "c_2"}))
+	must(s.PutMessage(Message{Discord: "10", Channel: "1", HFCP: "m_10", Conv: "c_1", Author: "discord/9"}))
+	must(s.PutMessage(Message{Discord: "11", Channel: "1", HFCP: "m_11", Conv: "c_1", Reacted: []string{"👍"}}))
+	must(s.PutMessage(Message{Discord: "20", Channel: "2", HFCP: "m_20", Conv: "c_2"}))
 	must(s.DeleteMessage("10"))
 	must(s.RemovePortal("2"))
 	must(s.SetCursor(77))
@@ -126,10 +126,10 @@ func TestJournal(t *testing.T) {
 		if s.Portal("2") != nil || s.PortalByConv("c_2") != nil || s.Message("20") != nil {
 			t.Error("the removed portal or its messages came back")
 		}
-		if s.Message("10") != nil || s.MessageByHCP("m_10") != nil {
+		if s.Message("10") != nil || s.MessageByHFCP("m_10") != nil {
 			t.Error("the deleted message came back")
 		}
-		if m := s.MessageByHCP("m_11"); m == nil || len(m.Reacted) != 1 {
+		if m := s.MessageByHFCP("m_11"); m == nil || len(m.Reacted) != 1 {
 			t.Errorf("message %+v", m)
 		}
 		if u := s.User("9"); u == nil || u.Name != "Judy (Discord)" {
@@ -207,9 +207,9 @@ func TestPending(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.PutPortal(Portal{Channel: "1", Conv: "c_1"})
-	s.PutPending(Pending{HCP: "m_1", Channel: "1", After: "100"})
-	s.PutPending(Pending{HCP: "m_2", Channel: "1", After: "100"})
-	s.PutPending(Pending{HCP: "m_3", Channel: "1", After: "100"})
+	s.PutPending(Pending{HFCP: "m_1", Channel: "1", After: "100"})
+	s.PutPending(Pending{HFCP: "m_2", Channel: "1", After: "100"})
+	s.PutPending(Pending{HFCP: "m_3", Channel: "1", After: "100"})
 	s.Close()
 	s, err = Open(path)
 	if err != nil {
@@ -218,7 +218,7 @@ func TestPending(t *testing.T) {
 	if p := s.Pending("m_1"); p == nil || p.Channel != "1" || p.After != "100" {
 		t.Fatalf("after a reopen: %+v", p)
 	}
-	s.PutMessage(Message{Discord: "200", Channel: "1", HCP: "m_1", Conv: "c_1"})
+	s.PutMessage(Message{Discord: "200", Channel: "1", HFCP: "m_1", Conv: "c_1"})
 	s.DonePending("m_2")
 	if s.Pending("m_1") != nil || s.Pending("m_2") != nil || s.Pending("m_3") == nil {
 		t.Fatal("mapping or done didn't clear it")
@@ -250,7 +250,7 @@ func TestPrune(t *testing.T) {
 	}
 	put := func(ch string, age time.Duration, inbound bool) string {
 		id := sf(now.Add(-age))
-		m := Message{Discord: id, Channel: ch, HCP: "m_" + id, Conv: "c_" + ch}
+		m := Message{Discord: id, Channel: ch, HFCP: "m_" + id, Conv: "c_" + ch}
 		if inbound {
 			m.Author = "discord/9"
 		}
@@ -269,8 +269,8 @@ func TestPrune(t *testing.T) {
 	old2 := put("2", 41*day, false)
 	in2 := put("2", 40*day, true)
 	// A pending post from long ago.
-	s.PutPending(Pending{HCP: "m_lost", Channel: "1", After: sf(now.Add(-35 * day))})
-	s.PutPending(Pending{HCP: "m_now", Channel: "1", After: sf(now)})
+	s.PutPending(Pending{HFCP: "m_lost", Channel: "1", After: sf(now.Add(-35 * day))})
+	s.PutPending(Pending{HFCP: "m_now", Channel: "1", After: sf(now)})
 
 	n, err := s.Prune(now)
 	if err != nil {
@@ -283,8 +283,8 @@ func TestPrune(t *testing.T) {
 			if got := s.Message(id) != nil; got != keep[id] {
 				t.Errorf("message %s kept %v, want %v", id, got, keep[id])
 			}
-			if got := s.MessageByHCP("m_"+id) != nil; got != keep[id] {
-				t.Errorf("by HCP %s kept %v, want %v", id, got, keep[id])
+			if got := s.MessageByHFCP("m_"+id) != nil; got != keep[id] {
+				t.Errorf("by HFCP %s kept %v, want %v", id, got, keep[id])
 			}
 		}
 		if s.Pending("m_lost") != nil || s.Pending("m_now") == nil {

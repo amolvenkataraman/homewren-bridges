@@ -54,7 +54,7 @@ func (p *person) last(conv, want string) msg {
 }
 
 func TestListsBot(t *testing.T) {
-	base := startHCPD(t)
+	base := startHomewren(t)
 	alice := login(t, base, "alice", "alice-password")
 	bob := register(t, base, "bob")
 

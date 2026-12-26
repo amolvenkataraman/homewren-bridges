@@ -29,8 +29,8 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/icholy/digest"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/numbers"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/numbers"
 )
 
 // Config is one line's SIP settings.
@@ -128,7 +128,7 @@ func New(cfg Config, logger *log.Logger) (*Line, error) {
 	default:
 		return nil, fmt.Errorf("line %s: transport is tls, tcp or udp", cfg.Name)
 	}
-	if l.ua, err = sipgo.NewUA(sipgo.WithUserAgent("hcp-phone"),
+	if l.ua, err = sipgo.NewUA(sipgo.WithUserAgent("homewren-phone"),
 		sipgo.WithUserAgenTLSConfig(&tls.Config{ServerName: host, RootCAs: cfg.RootCAs, MinVersion: tls.VersionTLS12}),
 		sipgo.WithUserAgentTransportLayerOptions(sip.WithTransportLayerReadFilter(l.filter)),
 		sipgo.WithUserAgentTransactionLayerOptions(sip.WithTransactionLayerTerminateOnConnClose())); err != nil {
@@ -511,7 +511,7 @@ func (l *Line) request(method sip.RequestMethod, uri sip.Uri, from, to sip.Heade
 	mf := sip.MaxForwardsHeader(70)
 	r.AppendHeader(&mf)
 	r.AppendHeader(l.contact())
-	r.AppendHeader(sip.NewHeader("User-Agent", "hcp-phone"))
+	r.AppendHeader(sip.NewHeader("User-Agent", "homewren-phone"))
 	r.SetTransport(strings.ToUpper(l.cfg.Transport))
 	l.mu.Lock()
 	r.SetDestination(l.peer.String())

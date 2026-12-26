@@ -7,7 +7,7 @@ import (
 	"fmt"
 	"time"
 
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/hfcp"
 )
 
 // Calls that can't be taken (the line is busy, the day's minutes are used
@@ -93,7 +93,7 @@ func (b *Bridge) missedLoop(ctx context.Context) error {
 					return ctx.Err()
 				}
 				left = true
-				if err != nil && !hcp.IsCode(err, "conflict.call") { // in a call with this number now: they'll know
+				if err != nil && !hfcp.IsCode(err, "conflict.call") { // in a call with this number now: they'll know
 					b.log.Printf("line %s: a missed call isn't logged: %v", l.ID, err)
 					if !permanent(err) {
 						break // the rest would fare no better; soon again
@@ -126,7 +126,7 @@ func (l *line) logMissed(ctx context.Context, number string) error {
 	for again := false; ; again = true {
 		conv, err := l.b.portal(ctx, number, "")
 		if err == nil {
-			err = l.b.hcp.MissedCall(ctx, conv, l.ID)
+			err = l.b.hfcp.MissedCall(ctx, conv, l.ID)
 		}
 		if again || !l.b.portalGone(number, err) {
 			return err

@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
-	"hcp-bridges/phone/hcp"
-	"hcp-bridges/phone/numbers"
-	"hcp-bridges/phone/texts"
+	"homewren-bridges/phone/hfcp"
+	"homewren-bridges/phone/numbers"
+	"homewren-bridges/phone/texts"
 )
 
 func (l *line) setBad(err error) {
@@ -188,8 +188,8 @@ func (l *line) askAgain(ctx context.Context) error {
 
 // permanent reports an answer of the server's that asking again won't change.
 func permanent(err error) bool {
-	var e *hcp.Error
-	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 408 && e.Status != 429 && !hcp.Transient(err)
+	var e *hfcp.Error
+	return errors.As(err, &e) && e.Status >= 400 && e.Status < 500 && e.Status != 401 && e.Status != 408 && e.Status != 429 && !hfcp.Transient(err)
 }
 
 // receive brings a batch home. It returns an error when the server didn't
@@ -212,8 +212,8 @@ func (l *line) receive(ctx context.Context, batch texts.Batch) error {
 		}
 		if in.At.IsZero() || !in.At.Before(started.Add(-overlap)) { // else it's from before the bridge
 			err := l.receiveOne(ctx, in)
-			var ne *hcp.NetError
-			var he *hcp.Error
+			var ne *hfcp.NetError
+			var he *hfcp.Error
 			switch {
 			case err == nil:
 			case ctx.Err() != nil, errors.As(err, &ne), errors.As(err, &he) && (he.Status == 401 || he.Status == 429), len(waiting) >= 3:
@@ -310,10 +310,10 @@ func (l *line) receiveOne(ctx context.Context, in texts.In) error {
 		err = l.deliver(ctx, in)
 	}
 	switch {
-	case hcp.IsCode(err, "reach.denied"):
+	case hfcp.IsCode(err, "reach.denied"):
 		return l.refuse(ctx, in, "you declined this sender, or your contact rules refuse them", "reach.denied")
 	case permanent(err):
-		var e *hcp.Error
+		var e *hfcp.Error
 		errors.As(err, &e)
 		return l.refuse(ctx, in, "the server refused it ("+e.Message+")", e.Code)
 	}
@@ -339,8 +339,8 @@ func (l *line) deliver(ctx context.Context, in texts.In) error {
 		}
 		text = strings.TrimSpace("[Group text, also to " + strings.Join(who, ", ") + ". An answer here goes only to the sender.]\n" + text)
 	}
-	msg := hcp.SendInput{Txn: "tel:" + l.ID + ":" + in.ID, Type: "msg.text",
-		Origin: &hcp.Origin{Net: Net, RemoteID: l.ID + ":" + in.ID, RemoteFrom: in.From, Line: l.ID}}
+	msg := hfcp.SendInput{Txn: "tel:" + l.ID + ":" + in.ID, Type: "msg.text",
+		Origin: &hfcp.Origin{Net: Net, RemoteID: l.ID + ":" + in.ID, RemoteFrom: in.From, Line: l.ID}}
 	if !in.At.IsZero() {
 		msg.Sent = &in.At
 	}
@@ -361,13 +361,13 @@ func (l *line) deliver(ctx context.Context, in texts.In) error {
 		if strings.HasPrefix(mime, "application/smil") { // MMS layout, nothing to see
 			continue
 		}
-		f, err := b.hcp.Upload(ctx, data, mime)
-		if permanent(err) && !hcp.IsCode(err, "forbidden") { // the words still come
+		f, err := b.hfcp.Upload(ctx, data, mime)
+		if permanent(err) && !hfcp.IsCode(err, "forbidden") { // the words still come
 			why := "the server refused it"
 			switch {
-			case hcp.IsCode(err, "limit.upload_size"):
+			case hfcp.IsCode(err, "limit.upload_size"):
 				why = "it is too big for this server"
-			case hcp.IsCode(err, "limit.upload_quota"):
+			case hfcp.IsCode(err, "limit.upload_quota"):
 				why = "the bridge's space on this server is full"
 			}
 			b.log.Printf("line %s: an attachment: %v", l.ID, err)
@@ -377,19 +377,19 @@ func (l *line) deliver(ctx context.Context, in texts.In) error {
 		if err != nil {
 			return err
 		}
-		msg.Files = append(msg.Files, hcp.FileRef{ID: f.ID, Mime: mime, Name: fmt.Sprintf("mms-%d%s", i+1, extOf(mime))})
+		msg.Files = append(msg.Files, hfcp.FileRef{ID: f.ID, Mime: mime, Name: fmt.Sprintf("mms-%d%s", i+1, extOf(mime))})
 	}
 	if len(msg.Files) > 0 {
 		msg.Type = "msg.file"
 	}
 	if text != "" {
-		msg.Body = &hcp.Body{Text: text}
+		msg.Body = &hfcp.Body{Text: text}
 	}
 	if msg.Body == nil && len(msg.Files) == 0 {
-		msg.Body = &hcp.Body{Text: "[An empty text]"}
+		msg.Body = &hfcp.Body{Text: "[An empty text]"}
 	}
-	err = b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(in.From), msg, nil)
-	if err != nil && !hcp.IsCode(err, "conflict.txn") {
+	err = b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", addrOf(in.From), msg, nil)
+	if err != nil && !hfcp.IsCode(err, "conflict.txn") {
 		return err
 	}
 	return b.st.Put("contact/"+in.From, l.ID)

@@ -13,15 +13,15 @@ import (
 	"strings"
 	"time"
 
-	"hcp-bridges/phone/hcp"
-	"hcp-bridges/phone/texts"
+	"homewren-bridges/phone/hfcp"
+	"homewren-bridges/phone/texts"
 )
 
 const maxFile = 5 << 20 // what a text can carry; providers take less
 
 // --- sending ---
 
-// outText is a text on its way out. It is written down before the HCP
+// outText is a text on its way out. It is written down before the HFCP
 // cursor moves on, and again before each step, so a crash or an outage
 // neither loses it nor sends it twice.
 type outText struct {
@@ -40,7 +40,7 @@ type outText struct {
 	Offers  []string  `json:"offers,omitempty"` // where its files are published: the same for every try
 }
 
-func (b *Bridge) queueText(number string, m *hcp.Message) error {
+func (b *Bridge) queueText(number string, m *hfcp.Message) error {
 	key := "out/" + m.ID
 	if b.st.Get(key, new(outText)) || b.st.Get("sent/"+m.ID, new(outText)) {
 		return nil
@@ -88,8 +88,8 @@ func (b *Bridge) msgStatus(ctx context.Context, msg, status, reason, remote stri
 	if remote != "" {
 		in["remote_id"] = remote
 	}
-	err := b.hcp.Do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", in, nil)
-	if hcp.IsCode(err, "not_found") { // deleted meanwhile
+	err := b.hfcp.Do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", in, nil)
+	if hfcp.IsCode(err, "not_found") { // deleted meanwhile
 		return nil
 	}
 	return err
@@ -146,7 +146,7 @@ func (l *line) queue(prefix string) []outText {
 }
 
 func (l *line) finishOut(ctx context.Context, o *outText, status, why string) error {
-	if err := l.b.msgStatus(ctx, o.Msg, status, why, o.ID); err != nil && hcp.Transient(err) {
+	if err := l.b.msgStatus(ctx, o.Msg, status, why, o.ID); err != nil && hfcp.Transient(err) {
 		return err
 	}
 	if o.ID != "" && status == "sent" {
@@ -256,9 +256,9 @@ func (l *line) accepted(ctx context.Context, o *outText, id string) error {
 
 // attach fetches the message's files from the server.
 func (l *line) attach(ctx context.Context, o *outText, out *texts.Out) error {
-	var m hcp.Message // again: its file addresses expire
-	err := l.b.hcp.Do(ctx, "GET", "/messages/"+url.PathEscape(o.Msg), "", nil, &m)
-	if hcp.IsCode(err, "not_found") || err == nil && m.Deleted {
+	var m hfcp.Message // again: its file addresses expire
+	err := l.b.hfcp.Do(ctx, "GET", "/messages/"+url.PathEscape(o.Msg), "", nil, &m)
+	if hfcp.IsCode(err, "not_found") || err == nil && m.Deleted {
 		return &texts.Refused{Why: "The message was deleted before it could be sent."}
 	}
 	if err != nil {
@@ -268,7 +268,7 @@ func (l *line) attach(ctx context.Context, o *outText, out *texts.Out) error {
 		if f.Size > maxFile {
 			return &texts.Refused{Why: "The picture or file is too big for a text."}
 		}
-		data, mime, err := l.b.hcp.Download(ctx, f.URL, maxFile)
+		data, mime, err := l.b.hfcp.Download(ctx, f.URL, maxFile)
 		if err != nil {
 			return err
 		}

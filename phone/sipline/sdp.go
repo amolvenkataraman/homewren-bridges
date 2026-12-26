@@ -11,7 +11,7 @@ import (
 	"strconv"
 	"strings"
 
-	"hcp-bridges/phone/audio"
+	"homewren-bridges/phone/audio"
 )
 
 // suite is the one SRTP suite this bridge uses: the one every provider has.

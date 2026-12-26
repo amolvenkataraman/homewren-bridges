@@ -4,15 +4,15 @@
 # run.sh: the phone, as a household uses it, with a mock in the phone
 # company's place. See "The phone rig" in ../README.md.
 #
-#   sudo HCPD_SRC=../../hcp-chat phone/rig/run.sh            the short run
+#   sudo HOMEWREN_SRC=../../homewren phone/rig/run.sh            the short run
 #   sudo … phone/rig/run.sh --all                            everything but the long call
 #   sudo … phone/rig/run.sh --long                           one call of ten minutes
 #   sudo … phone/rig/run.sh --only 'busy|voicemail'          some of it
 #   … --shapes                    and then: is the mock like Telnyx's own client says?
 #
 # DATABASE_URL names a Postgres where the rig may make a database of its own
-# (hcp_rig_…, dropped again); the default is docker compose's.
-# HCP_SPEECH_MODEL (docs/03 of the server) also has the voicemail written down.
+# (homewren_rig_…, dropped again); the default is docker compose's.
+# HOMEWREN_SPEECH_MODEL (docs/03 of the server) also has the voicemail written down.
 #
 # Everything runs in three network namespaces that have no way out of this
 # computer: home (server, bridge, browser), a home router, and the phone
@@ -20,7 +20,7 @@
 # reached, whatever is misconfigured. Root is needed to make them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-src=${HCPD_SRC:-$here/../../../hcp}
+src=${HOMEWREN_SRC:-$here/../../../hfcp}
 work=${RIG_WORK:-$(mktemp -d /tmp/phone-rig-XXXXXX)}
 mkdir -p "$work"
 export RIG_WORK=$work
@@ -36,8 +36,8 @@ done
 # What is tested: the programs a household runs, built from here.
 if [ -z "${RIG_NO_BUILD:-}" ]; then
   mkdir -p "$work/bin"
-  (cd "$src" && go build -o "$work/bin/hcpd" ./cmd/hcpd)
-  (cd "$here/.." && CGO_ENABLED=0 go build -o "$work/bin/hcp-phone" ./cmd/hcp-phone)
+  (cd "$src" && go build -o "$work/bin/homewren" ./cmd/homewren)
+  (cd "$here/.." && CGO_ENABLED=0 go build -o "$work/bin/homewren-phone" ./cmd/homewren-phone)
   if [ ! -d "$work/bin/web" ] || [ -n "${RIG_WEB:-}" ]; then
     [ -d "$src/web/node_modules" ] || (cd "$src/web" && npm ci >/dev/null)
     (cd "$src/web" && npx vite build --outDir "$work/bin/web" --emptyOutDir >/dev/null)
@@ -97,7 +97,7 @@ r iptables -A FORWARD -i wan -o lan -m conntrack --ctstate ESTABLISHED,RELATED,D
 # The database is outside: one socket leads to it.
 rm -f "$work/.s.PGSQL.5432"
 node "$here/relay.mjs" "$work/.s.PGSQL.5432" >/dev/null & relay=$!
-login=$(printf %s "${DATABASE_URL:-postgres://hcp:hcp@127.0.0.1:5432/hcp}" | sed -E 's#^[a-z]+://([^@]*)@.*#\1#')
+login=$(printf %s "${DATABASE_URL:-postgres://homewren:homewren@127.0.0.1:5432/homewren}" | sed -E 's#^[a-z]+://([^@]*)@.*#\1#')
 export RIG_DB="postgres://$login@/NAME?host=$work"
 export RIG_HOME=$H RIG_ROUTER=$R RIG_CARRIER=$C
 status=0

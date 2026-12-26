@@ -9,9 +9,9 @@ import (
 	"slices"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
+	"homewren-bridges/discord/state"
 )
 
 // Catch-up: the Discord messages the bridge may have missed, fetched with
@@ -19,7 +19,7 @@ import (
 // lost:
 //   - a new Gateway session (the bridge's start, or a session Discord
 //     wouldn't resume), which replays nothing (READY);
-//   - hcpd coming back after an outage, and any dispatch that had to wait
+//   - homewren coming back after an outage, and any dispatch that had to wait
 //     one out (requestCatchUp), in case the Gateway's queue overflowed and
 //     Discord didn't replay what it missed.
 //
@@ -197,14 +197,14 @@ func noticeTime(t time.Time) string { return t.UTC().Format("2006-01-02 15:04 UT
 func (b *Bridge) notice(ctx context.Context, p state.Portal, txn, text string) error {
 	conv := p.Conv
 	if p.DM {
-		var c hcp.Conversation
-		if err := b.hcp.Do(ctx, "POST", "/conversations", "", map[string]any{"type": "direct", "members": []string{b.self.Owner}}, &c); err != nil {
+		var c hfcp.Conversation
+		if err := b.hfcp.Do(ctx, "POST", "/conversations", "", map[string]any{"type": "direct", "members": []string{b.self.Owner}}, &c); err != nil {
 			return err
 		}
 		conv, text = c.ID, "In the Discord DM with "+p.Name+": "+text
 	} else if err := b.ensureMember(ctx, &p, b.self.User); err != nil {
 		return err
 	}
-	in := hcp.SendInput{Txn: txn, Type: "msg.text", Body: &hcp.Body{Text: text}}
-	return b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", "", in, nil)
+	in := hfcp.SendInput{Txn: txn, Type: "msg.text", Body: &hfcp.Body{Text: text}}
+	return b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", "", in, nil)
 }

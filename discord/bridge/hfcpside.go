@@ -15,23 +15,23 @@ import (
 	"time"
 	"unicode/utf8"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
+	"homewren-bridges/discord/state"
 )
 
-// hcpLoop follows the HCP event feed (spec §10.8), saving the cursor after
-// each batch. An event that fails transiently (Discord or hcpd down, a 5xx)
+// hfcpLoop follows the HFCP event feed (spec §10.8), saving the cursor after
+// each batch. An event that fails transiently (Discord or homewren down, a 5xx)
 // holds up the batch: it is tried again with backoff (persist) and the
 // cursor stays put, so a crash meanwhile replays it. If both services
 // answer and it still fails, it is given up, and a message is marked
 // failed at home.
 //
-// When hcpd comes back after an outage (the feed failed, or an event had to
+// When homewren comes back after an outage (the feed failed, or an event had to
 // wait), it asks for a catch-up from Discord: messages said meanwhile may
 // never have reached the bridge, if the Gateway's queue overflowed and
 // Discord didn't replay them.
-func (b *Bridge) hcpLoop(ctx context.Context) error {
+func (b *Bridge) hfcpLoop(ctx context.Context) error {
 	down := false
 	for {
 		after := b.st.Cursor()
@@ -39,16 +39,16 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 		if down {
 			wait = 0 // answer at once, so its return is noticed at once
 		}
-		next, evs, err := b.hcp.Events(ctx, after, wait)
+		next, evs, err := b.hfcp.Events(ctx, after, wait)
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
-			if e, ok := err.(*hcp.Error); ok && e.Status == 401 {
-				return fmt.Errorf("hcp refused the bridge token: %w", err)
+			if e, ok := err.(*hfcp.Error); ok && e.Status == 401 {
+				return fmt.Errorf("hfcp refused the bridge token: %w", err)
 			}
 			down = down || transient(err)
-			b.log.Printf("hcp events: %v", err)
+			b.log.Printf("hfcp events: %v", err)
 			if sleepCtx(ctx, 3*b.minBackoff()) != nil {
 				return ctx.Err()
 			}
@@ -56,13 +56,13 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 		}
 		if down {
 			down = false
-			b.log.Printf("hcpd is back: catching up with Discord")
+			b.log.Printf("homewren is back: catching up with Discord")
 			b.requestCatchUp()
 		}
 		waits := b.waits.Load()
 		for _, ev := range evs {
-			what := fmt.Sprintf("hcp %s %d", ev.Type, ev.Seq)
-			err := b.persist(ctx, what, func() error { return b.onHCP(ctx, ev) })
+			what := fmt.Sprintf("hfcp %s %d", ev.Type, ev.Seq)
+			err := b.persist(ctx, what, func() error { return b.onHFCP(ctx, ev) })
 			if err != nil {
 				if ctx.Err() != nil {
 					return ctx.Err()
@@ -96,17 +96,17 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
-func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
+func (b *Bridge) onHFCP(ctx context.Context, ev hfcp.Event) error {
 	conv := ev.ConvID()
 	switch ev.Type {
 	case "bridge.open":
-		var o hcp.Open
+		var o hfcp.Open
 		if err := json.Unmarshal(ev.Data, &o); err != nil {
 			return err
 		}
 		return b.onOpen(ctx, o)
 	case "bridge.request":
-		var r hcp.Request
+		var r hfcp.Request
 		if err := json.Unmarshal(ev.Data, &r); err != nil {
 			return err
 		}
@@ -120,7 +120,7 @@ func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
 		b.forgetConv(conv)
 		return nil
 	case "msg.new":
-		var m hcp.Message
+		var m hfcp.Message
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			return err
 		}
@@ -133,7 +133,7 @@ func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
 		}
 		return b.toDiscord(ctx, p, &m)
 	case "msg.edited":
-		var m hcp.Message
+		var m hfcp.Message
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			return err
 		}
@@ -141,7 +141,7 @@ func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
 		if p == nil || b.echo(&m) {
 			return nil
 		}
-		l := b.st.MessageByHCP(m.ID)
+		l := b.st.MessageByHFCP(m.ID)
 		if l == nil || l.Author != "" {
 			return nil
 		}
@@ -158,12 +158,12 @@ func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
 		}
 		return b.dc.EditMessage(ctx, l.Channel, l.Discord, b.botContent(p, m.From.Addr, c.Name(m.From.Addr), content))
 	case "msg.deleted":
-		var m hcp.Message
+		var m hfcp.Message
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			return err
 		}
 		p := b.st.PortalByConv(conv)
-		l := b.st.MessageByHCP(m.ID)
+		l := b.st.MessageByHFCP(m.ID)
 		if p == nil || l == nil {
 			return nil
 		}
@@ -199,18 +199,18 @@ func (b *Bridge) onHCP(ctx context.Context, ev hcp.Event) error {
 	return nil
 }
 
-// echo reports messages the bridge itself put into HCP.
-func (b *Bridge) echo(m *hcp.Message) bool {
+// echo reports messages the bridge itself put into HFCP.
+func (b *Bridge) echo(m *hfcp.Message) bool {
 	return b.ours(m.From.Addr) || (m.Origin != nil && m.Origin.Net == Net)
 }
 
 // gaveUpOn marks a message failed at home after persist gave up on it.
-func (b *Bridge) gaveUpOn(ctx context.Context, ev hcp.Event, err error) {
-	var m hcp.Message
+func (b *Bridge) gaveUpOn(ctx context.Context, ev hfcp.Event, err error) {
+	var m hfcp.Message
 	if json.Unmarshal(ev.Data, &m) != nil || b.st.PortalByConv(ev.ConvID()) == nil || b.echo(&m) || m.Deleted {
 		return
 	}
-	if b.st.MessageByHCP(m.ID) != nil {
+	if b.st.MessageByHFCP(m.ID) != nil {
 		return // it did go out
 	}
 	if serr := b.status(ctx, m.ID, "failed", reasonFor(err)); serr != nil {
@@ -237,12 +237,12 @@ func reasonFor(err error) string {
 	return err.Error()
 }
 
-// toDiscord posts an HCP person's message to the linked channel and
-// reports the outcome (msg.status). A transient failure (Discord or hcpd
+// toDiscord posts an HFCP person's message to the linked channel and
+// reports the outcome (msg.status). A transient failure (Discord or homewren
 // down, a 5xx) reports nothing and returns the error, for the caller to
 // try again; anything else is reported as failed.
-func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hcp.Message) error {
-	if b.st.MessageByHCP(m.ID) != nil {
+func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hfcp.Message) error {
+	if b.st.MessageByHFCP(m.ID) != nil {
 		// Relayed already: the event is replayed after a crash or a failed
 		// status, so the status may be missing. Saying sent again is harmless.
 		return b.status(ctx, m.ID, "sent", "")
@@ -263,9 +263,9 @@ func (b *Bridge) toDiscord(ctx context.Context, p *state.Portal, m *hcp.Message)
 	return b.status(ctx, m.ID, "sent", "")
 }
 
-// post sends an HCP message to Discord and records the mapping. failed
+// post sends an HFCP message to Discord and records the mapping. failed
 // lists files that couldn't go.
-func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (failed []string, err error) {
+func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hfcp.Message) (failed []string, err error) {
 	content, err := b.compose(ctx, m)
 	if err != nil {
 		return nil, err
@@ -276,9 +276,9 @@ func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (fai
 			failed = append(failed, f.Name+" is too large for Discord")
 			continue
 		}
-		data, ctype, err := b.hcp.Download(ctx, f.URL, b.cfg.MaxFileBytes)
+		data, ctype, err := b.hfcp.Download(ctx, f.URL, b.cfg.MaxFileBytes)
 		if transient(err) || ctx.Err() != nil {
-			return nil, err // hcpd is down: try the whole message again
+			return nil, err // homewren is down: try the whole message again
 		}
 		if err != nil {
 			failed = append(failed, f.Name+": "+err.Error())
@@ -322,7 +322,7 @@ func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (fai
 		if dm, err = b.findPosted(ctx, p, pd, webhook, send); err != nil {
 			return nil, err
 		}
-	} else if err := b.st.PutPending(state.Pending{HCP: m.ID, Channel: p.Channel, After: discordapi.SnowflakeAt(time.Now().Add(-pendingSlack))}); err != nil {
+	} else if err := b.st.PutPending(state.Pending{HFCP: m.ID, Channel: p.Channel, After: discordapi.SnowflakeAt(time.Now().Add(-pendingSlack))}); err != nil {
 		return nil, err
 	}
 	if dm == nil {
@@ -343,7 +343,7 @@ func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (fai
 		}
 		dm = &posted
 	}
-	if err := b.st.PutMessage(state.Message{Discord: dm.ID, Channel: p.Channel, HCP: m.ID, Conv: p.Conv, Webhook: webhook}); err != nil {
+	if err := b.st.PutMessage(state.Message{Discord: dm.ID, Channel: p.Channel, HFCP: m.ID, Conv: p.Conv, Webhook: webhook}); err != nil {
 		return nil, err
 	}
 	return failed, nil
@@ -353,9 +353,9 @@ func (b *Bridge) post(ctx context.Context, p *state.Portal, m *hcp.Message) (fai
 // that disagree with Discord's.
 const pendingSlack = 5 * time.Minute
 
-// nonceFor is a bot post's nonce: 25 characters from the HCP message id.
-func nonceFor(hcpID string) string {
-	h := sha256.Sum256([]byte(hcpID))
+// nonceFor is a bot post's nonce: 25 characters from the HFCP message id.
+func nonceFor(hfcpID string) string {
+	h := sha256.Sum256([]byte(hfcpID))
 	return "h" + hex.EncodeToString(h[:])[:24]
 }
 
@@ -387,7 +387,7 @@ func (b *Bridge) findPosted(ctx context.Context, p *state.Portal, pd *state.Pend
 				ours = m.WebhookID == p.WebhookID && m.Author.Username == send.Username
 			}
 			if ours && strings.TrimSpace(m.Content) == strings.TrimSpace(send.Content) && len(m.Attachments) == len(send.Files) {
-				b.log.Printf("found %s on Discord (%s), posted before a crash or a lost answer: not posting it again", pd.HCP, m.ID)
+				b.log.Printf("found %s on Discord (%s), posted before a crash or a lost answer: not posting it again", pd.HFCP, m.ID)
 				return m, nil
 			}
 		}
@@ -403,16 +403,16 @@ func (b *Bridge) status(ctx context.Context, msg, status, reason string) error {
 	if reason != "" {
 		body["reason"] = trim(reason, 500)
 	}
-	return b.hcp.Do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", body, nil)
+	return b.hfcp.Do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", body, nil)
 }
 
-// compose is the Discord text for an HCP message: a quote line for replies,
+// compose is the Discord text for an HFCP message: a quote line for replies,
 // then the text, cut to Discord's 2000 characters.
-func (b *Bridge) compose(ctx context.Context, m *hcp.Message) (string, error) {
+func (b *Bridge) compose(ctx context.Context, m *hfcp.Message) (string, error) {
 	text := m.Text()
 	if m.ReplyTo != nil {
-		var orig hcp.Message
-		if err := b.hcp.Do(ctx, "GET", "/messages/"+url.PathEscape(*m.ReplyTo), "", nil, &orig); err == nil && !orig.Deleted {
+		var orig hfcp.Message
+		if err := b.hfcp.Do(ctx, "GET", "/messages/"+url.PathEscape(*m.ReplyTo), "", nil, &orig); err == nil && !orig.Deleted {
 			who := orig.From.Addr
 			if c, err := b.conv(ctx, m.Conv); err == nil {
 				who = c.Name(who)
@@ -437,14 +437,14 @@ func (b *Bridge) botContent(p *state.Portal, from, name, content string) string 
 }
 
 // syncReaction makes the bot's reactions on a Discord message match the
-// HCP people (not bridged users) who reacted with a key.
+// HFCP people (not bridged users) who reacted with a key.
 func (b *Bridge) syncReaction(ctx context.Context, msgID, key string) error {
-	l := b.st.MessageByHCP(msgID)
+	l := b.st.MessageByHFCP(msgID)
 	if l == nil || !emojiOnly(key) {
 		return nil
 	}
-	var m hcp.Message
-	if err := b.hcp.Do(ctx, "GET", "/messages/"+url.PathEscape(msgID), "", nil, &m); err != nil {
+	var m hfcp.Message
+	if err := b.hfcp.Do(ctx, "GET", "/messages/"+url.PathEscape(msgID), "", nil, &m); err != nil {
 		return err
 	}
 	people := 0
@@ -498,7 +498,7 @@ func webhookName(n string) string {
 		}
 	}
 	if n == "" {
-		n = "HCP"
+		n = "HFCP"
 	}
 	return trim(n, 80)
 }

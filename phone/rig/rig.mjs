@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 // rig.mjs: a household uses its phone number, step by step: real calls and
-// texts through the web app, hcpd and hcp-phone to a mock phone company
+// texts through the web app, homewren and homewren-phone to a mock phone company
 // (carrier.mjs), and what each step is measured by. Started by run.sh.
 
 import assert from 'node:assert/strict'
@@ -273,7 +273,7 @@ step('all', 'the caller gives up: a missed call', async () => {
   await meera.locator('[aria-label^="Incoming voice call"]').first().waitFor()
   await tel.sees('Outcome', (e) => e.Tag === 'gone' && e.Status !== 'ANSWER', { from })
   await until('it to stop ringing', async () => !(await meera.locator('[aria-label^="Incoming voice call"]').first().isVisible()))
-  const m = await message('meera', '32', (m) => m.type === 'hcp.call' && m.sent >= t0 || /[Mm]issed/.test(m.fallback || ''))
+  const m = await message('meera', '32', (m) => m.type === 'hfcp.call' && m.sent >= t0 || /[Mm]issed/.test(m.fallback || ''))
   return m.fallback
 })
 
@@ -290,7 +290,7 @@ step('short', 'voicemail: the caller hears the greeting, and the message arrives
   const r = compare({ x: got, t: 0 }, { x: pad(said.x, 0, 13), t: 0 }, { most: 12_000 })
   await quiet()
   assert(r.found > 0.8, `what was said is what is kept (${pct(r.found)})`)
-  const words = process.env.HCP_SPEECH_MODEL && (await message('meera', '33', (m) => m.transcript?.text, 60_000)).transcript.text
+  const words = process.env.HOMEWREN_SPEECH_MODEL && (await message('meera', '33', (m) => m.transcript?.text, 60_000)).transcript.text
   if (SHOTS) {
     await meera.getByRole('complementary', { name: 'Conversations' }).getByRole('button', { name: /0133/ }).first().click()
     await sleep(1200)
@@ -468,7 +468,7 @@ step('all', 'the bridge is killed as it sends: sent once', async () => {
   await stop(phone, 'SIGKILL')
   await write(meera, 'And one while it was away')
   await sleep(500)
-  phone = home.bridgeUp('hcp-phone', bridgeOf)
+  phone = home.bridgeUp('homewren-phone', bridgeOf)
   await tel.sees('Text', (e) => e.text === 'And one while it was away', { from, ms: 90_000 }) // it looks for the first for 45 s before it sends again
   await sleep(4000)
   const got = (await billed('54')).map((x) => x.text)
@@ -609,7 +609,7 @@ step('all', 'recording a call: the other side hears the tone', async () => {
   await quiet()
   const { heard } = theirTape('rec', from)
   const t = tone(heard.x, 1400, { share: 0.4 }).starts.filter((x, i, all) => !i || x - all[i - 1] > 2)
-  const m = await message('meera', '36', (m) => m.type === 'hcp.recording')
+  const m = await message('meera', '36', (m) => m.type === 'hfcp.recording')
   assert(t.length >= 2, `the tone is heard more than once (${t.map((x) => x.toFixed(1))})`)
   return `1400 Hz at ${t.map((x) => x.toFixed(1)).join(' and ')} s; ${m.fallback}`
 })
@@ -620,7 +620,7 @@ step('all', 'the bridge is killed in a call: its call is ended when it is back',
   await stop(phone, 'SIGKILL')
   const t = Date.now()
   await sleep(1500)
-  phone = home.bridgeUp('hcp-phone', bridgeOf)
+  phone = home.bridgeUp('homewren-phone', bridgeOf)
   await quiet(20_000)
   const over = Date.now() - t
   const cdr = await tel.sees('Cdr', undefined, { from: c.from })
@@ -682,7 +682,7 @@ step('all', 'the router forgets its connections: calls in, and a call going on',
 async function cant() {
   const c = await callOut(meera, typed('01'))
   const row = meera.getByRole('main').getByText(/^Voice call · /).last()
-  await until('the call to have failed', async () => !(await button(meera, 'Hang up').isVisible()) && (await lastChat('meera', '01')).last_message?.type === 'hcp.call' && Date.now() - c.at > 700, 60_000)
+  await until('the call to have failed', async () => !(await button(meera, 'Hang up').isVisible()) && (await lastChat('meera', '01')).last_message?.type === 'hfcp.call' && Date.now() - c.at > 700, 60_000)
   return { says: (await row.innerText()).replace(/^Voice call · /, ''), secs: (Date.now() - c.at) / 1000 }
 }
 step('all', 'the phone company is away, and back', async () => {
@@ -702,13 +702,13 @@ step('all', 'the phone company is away, and back', async () => {
 })
 step('all', 'a wrong password: said plainly, and not hammered', async () => {
   await stop(phone)
-  phone = home.bridgeUp('hcp-phone', bridgeOf, { env: { HCP_PHONE_HOME_SIP_PASSWORD: 'wrong' } })
+  phone = home.bridgeUp('homewren-phone', bridgeOf, { env: { HOMEWREN_PHONE_HOME_SIP_PASSWORD: 'wrong' } })
   await until('the refusal', () => /refused the user name or password/.test(phone.text), 30_000)
   const { says } = await cant()
   await sleep(10_000)
   const tries = (phone.text.match(/calls don't work: .*password/g) || []).length
   await stop(phone)
-  phone = home.bridgeUp('hcp-phone', bridgeOf)
+  phone = home.bridgeUp('homewren-phone', bridgeOf)
   await until('the line to be back', async () => (await tel.do('contacts')).length === 1, 20_000)
   assert.match(says, /password/)
   assert.equal(tries, 1, 'hammering gets an address blocked')
@@ -795,7 +795,7 @@ step('long', 'the bridge dies for good: the phone company ends the call by itsel
   const t = Date.now()
   await quiet(400_000)
   const cdr = await tel.sees('Cdr', undefined, { from: c.from })
-  phone = home.bridgeUp('hcp-phone', bridgeOf)
+  phone = home.bridgeUp('homewren-phone', bridgeOf)
   return `after ${((Date.now() - t) / 1000).toFixed(0)} s, by the session timer (billed ${cdr.BillableSeconds} s). Asterisk keeps one; whether Telnyx does isn't documented`
 })
 // ---------------------------------------------------------------------------
@@ -814,7 +814,7 @@ async function main() {
   await tel.do('hook', { url: `https://phone.home.test/hook/${home.hookSecret}/home` })
   for (const [u, n] of [['meera', 'Meera'], ['arjun', 'Arjun'], ['paati', 'Paati'], ['leo', 'Leo'], ['nila', 'Nila']]) await home.person(u, n)
   bridgeOf = await home.makeBridge('meera')
-  phone = home.bridgeUp('hcp-phone', bridgeOf)
+  phone = home.bridgeUp('homewren-phone', bridgeOf)
   web = home.browsers = new Browsers(dir, home.app)
   meera = await web.open(home, 'meera')
   console.log(`ready in ${((Date.now() - t0) / 1000).toFixed(1)} s\n`)

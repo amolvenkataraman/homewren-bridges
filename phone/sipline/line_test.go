@@ -14,8 +14,8 @@ import (
 
 	"github.com/pion/rtp"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/fakesip"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/fakesip"
 )
 
 const (

@@ -14,8 +14,8 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/hcp"
-	"hcp-bridges/phone/texts"
+	"homewren-bridges/phone/hfcp"
+	"homewren-bridges/phone/texts"
 )
 
 // The news that a call is to be dialled can come twice, or after its end:
@@ -23,14 +23,14 @@ import (
 func TestDialledOnce(t *testing.T) {
 	s := httptest.NewServer(http.NotFoundHandler())
 	defer s.Close()
-	b, err := New(Config{HCPURL: s.URL + "/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
+	b, err := New(Config{HFCPURL: s.URL + "/v1", HFCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
 		SIP: SIPConfig{Server: "127.0.0.2", User: "u", Password: "p"}, MaxCallsPerDay: 9}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer b.st.Close()
 	b.self.ID = "b_1"
-	var c hcp.Call
+	var c hfcp.Call
 	c.ID, c.State, c.By, c.StartedAt = "k_1", "ringing", "alice", time.Now()
 	c.Line.ID, c.Remote.Addr, c.Remote.State = "b_1/us", "tel/+14155550123", "dialing"
 	for range 3 {
@@ -50,7 +50,7 @@ func TestDialledOnce(t *testing.T) {
 
 // The clock is set back a day: yesterday's budget isn't there again.
 func TestClockSetBack(t *testing.T) {
-	b, err := New(Config{HCPURL: "http://127.0.0.1:1/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
+	b, err := New(Config{HFCPURL: "http://127.0.0.1:1/v1", HFCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
 		SIP: SIPConfig{Server: "127.0.0.2", User: "u", Password: "p"}}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
@@ -84,7 +84,7 @@ func TestMissedDue(t *testing.T) {
 // The clock was a month ahead for a while. What was spent then counts today,
 // and not until that day comes.
 func TestClockWasAhead(t *testing.T) {
-	b, err := New(Config{HCPURL: "http://127.0.0.1:1/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
+	b, err := New(Config{HFCPURL: "http://127.0.0.1:1/v1", HFCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "sip",
 		SIP: SIPConfig{Server: "127.0.0.2", User: "u", Password: "p"}}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)
@@ -114,19 +114,19 @@ func TestRefusedTextsOneNote(t *testing.T) {
 		mu.Lock()
 		defer mu.Unlock()
 		if strings.HasSuffix(r.URL.Path, "/messages") {
-			if r.Header.Get("HCP-Act-As") != "" {
+			if r.Header.Get("HFCP-Act-As") != "" {
 				w.WriteHeader(400)
 				w.Write([]byte(`{"error":{"code":"` + code + `","message":"no"}}`))
 				return
 			}
-			var m hcp.SendInput
+			var m hfcp.SendInput
 			json.NewDecoder(r.Body).Decode(&m)
 			notes[m.Txn]++
 		}
 		w.Write([]byte(`{"id":"c_1"}`))
 	}))
 	defer s.Close()
-	b, err := New(Config{HCPURL: s.URL + "/v1", HCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "telnyx",
+	b, err := New(Config{HFCPURL: s.URL + "/v1", HFCPToken: "t", StateDir: t.TempDir(), Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "telnyx",
 		SIP: SIPConfig{Off: true}, Texts: TextConfig{Key: "k"}}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)

@@ -6,11 +6,11 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/bridge"
-	"hcp-bridges/discord/discordapi"
+	"homewren-bridges/discord/bridge"
+	"homewren-bridges/discord/discordapi"
 )
 
-// presenceOf is a person's state as p sees it in HCP.
+// presenceOf is a person's state as p sees it in HFCP.
 func presenceOf(p *person, addr string) (string, bool) {
 	var snap struct {
 		People []struct {
@@ -27,8 +27,8 @@ func presenceOf(p *person, addr string) (string, bool) {
 	return "offline", false
 }
 
-// Discord people's presence against a real hcpd: their states, only for
-// those who share a portal, again after hcpd and Discord sessions restart.
+// Discord people's presence against a real homewren: their states, only for
+// those who share a portal, again after homewren and Discord sessions restart.
 func TestPresence(t *testing.T) {
 	r := newRig(t)
 	general := r.fake.AddChannel("general")
@@ -56,7 +56,7 @@ func TestPresence(t *testing.T) {
 	if s, _ := presenceOf(r.bob, c); s != "offline" {
 		t.Fatalf("Bob, who isn't in the portal, sees %q", s)
 	}
-	// Someone HCP has never met isn't reported.
+	// Someone HFCP has never met isn't reported.
 	r.fake.SetPresence(dave, "online", "desktop")
 	time.Sleep(200 * time.Millisecond)
 	if s, _ := presenceOf(r.alice, "discord/"+dave.ID); s != "offline" {
@@ -67,11 +67,11 @@ func TestPresence(t *testing.T) {
 	r.fake.SetPresence(charlie, "online", "desktop")
 	is("back", "online", false)
 
-	// hcpd restarts: it kept nothing, the bridge tells it again.
+	// homewren restarts: it kept nothing, the bridge tells it again.
 	r.s.kill()
 	time.Sleep(200 * time.Millisecond)
 	r.s.launch()
-	is("after hcpd restarted", "online", false)
+	is("after homewren restarted", "online", false)
 }
 
 // Without the Presence Intent the bridge works, and shows no presence.

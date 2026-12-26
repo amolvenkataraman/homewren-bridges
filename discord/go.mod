@@ -1,4 +1,4 @@
-module hcp-bridges/discord
+module homewren-bridges/discord
 
 go 1.26
 

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package loopback is the reference HCP bridge (spec §10). It bridges to
+// Package loopback is the reference HFCP bridge (spec §10). It bridges to
 // Loop, an imaginary network that lives inside the bridge's own process
 // (network.go), so every part of the Bridges profile can be exercised and
 // read without any real network, account or company.
@@ -11,13 +11,13 @@
 //
 // The shape is the one every bridge has (spec §10.8):
 //
-//	HCP feed   ──hcpLoop──▶  relay to the network, then report msg status;
+//	HFCP feed   ──hfcpLoop──▶  relay to the network, then report msg status;
 //	                         answer bridge.open (the owner typed loop/<id>)
 //	network    ──loopLoop─▶  bridged user + portal, then send with
-//	                         HCP-Act-As, txn from the remote id, and origin
+//	                         HFCP-Act-As, txn from the remote id, and origin
 //
 // Both loops read a stream after a stored cursor, and every write is
-// idempotent (txn on the HCP side, a nonce on the network side), so a
+// idempotent (txn on the HFCP side, a nonce on the network side), so a
 // crash at any point is repaired by reading the same events again.
 // The bridge keeps no mapping tables: the server remembers each portal's and
 // message's remote_id (§10.3–10.4), and Loop remembers the nonce.
@@ -46,8 +46,8 @@ const maxFile = 10 << 20 // per file, both ways
 
 // Config is the bridge's configuration.
 type Config struct {
-	HCPURL      string // the API base, such as https://chat.home.example/v1
-	Token       string // the bridge token, hcp_bridge_…
+	HFCPURL     string // the API base, such as https://chat.home.example/v1
+	Token       string // the bridge token, hfcp_bridge_…
 	StateDir    string // where the cursors (and Loop itself) are kept
 	ControlAddr string // optional: serve Loop's remote control here (control.go)
 	Log         *log.Logger
@@ -57,28 +57,28 @@ type Config struct {
 // Bridge is one running bridge.
 type Bridge struct {
 	cfg  Config
-	hcp  *hcpClient
+	hfcp *hfcpClient
 	Loop *Network
-	self hcpBridge
+	self hfcpBridge
 	log  *log.Logger
 
 	mu      sync.Mutex
 	saveMu  sync.Mutex // one writer of bridge.json at a time (both loops save)
-	state   struct{ HCPCursor, LoopCursor int64 }
-	portals map[string]string   // Loop chat → HCP conversation
-	chats   map[string]string   // HCP conversation → Loop chat
-	convs   map[string]*hcpConv // conversations, for display names
+	state   struct{ HFCPCursor, LoopCursor int64 }
+	portals map[string]string    // Loop chat → HFCP conversation
+	chats   map[string]string    // HFCP conversation → Loop chat
+	convs   map[string]*hfcpConv // conversations, for display names
 }
 
 // New opens the bridge's state; Run starts it.
 func New(cfg Config) (*Bridge, error) {
-	if cfg.HCPURL == "" || cfg.Token == "" || cfg.StateDir == "" {
-		return nil, errors.New("the HCP URL, the bridge token and a state directory are required")
+	if cfg.HFCPURL == "" || cfg.Token == "" || cfg.StateDir == "" {
+		return nil, errors.New("the HFCP URL, the bridge token and a state directory are required")
 	}
 	// The token must never cross the network in the clear.
-	if u, err := url.Parse(cfg.HCPURL); err != nil || (u.Scheme != "https" &&
+	if u, err := url.Parse(cfg.HFCPURL); err != nil || (u.Scheme != "https" &&
 		!(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost"))) {
-		return nil, errors.New("the HCP URL must be https (plain http only to this machine, for testing)")
+		return nil, errors.New("the HFCP URL must be https (plain http only to this machine, for testing)")
 	}
 	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
 		return nil, err
@@ -94,8 +94,8 @@ func New(cfg Config) (*Bridge, error) {
 		return nil, err
 	}
 	b := &Bridge{cfg: cfg, Loop: loop, log: cfg.Log,
-		hcp:     &hcpClient{base: strings.TrimRight(cfg.HCPURL, "/"), token: cfg.Token, http: cfg.HTTP},
-		portals: map[string]string{}, chats: map[string]string{}, convs: map[string]*hcpConv{}}
+		hfcp:    &hfcpClient{base: strings.TrimRight(cfg.HFCPURL, "/"), token: cfg.Token, http: cfg.HTTP},
+		portals: map[string]string{}, chats: map[string]string{}, convs: map[string]*hfcpConv{}}
 	if data, err := os.ReadFile(b.statePath()); err == nil {
 		if err := json.Unmarshal(data, &b.state); err != nil {
 			return nil, err
@@ -122,31 +122,31 @@ func (b *Bridge) saveState() error {
 // Run bridges until ctx ends or something fatal happens.
 func (b *Bridge) Run(ctx context.Context) error {
 	// Who am I? The server says: network name, owner, own user, device.
-	if err := b.hcp.do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
-		return fmt.Errorf("hcp: %w", err)
+	if err := b.hfcp.do(ctx, "GET", "/bridge", "", nil, &b.self); err != nil {
+		return fmt.Errorf("hfcp: %w", err)
 	}
 	// What it carries, and that it relays other household members'
 	// messages labelled with their names (§10.6).
-	if err := b.hcp.do(ctx, "PATCH", "/bridge", "", map[string]any{"features": Features, "relays_household": true}, &b.self); err != nil {
-		return fmt.Errorf("hcp: declaring features: %w", err)
+	if err := b.hfcp.do(ctx, "PATCH", "/bridge", "", map[string]any{"features": Features, "relays_household": true}, &b.self); err != nil {
+		return fmt.Errorf("hfcp: declaring features: %w", err)
 	}
-	if b.state.HCPCursor == 0 {
+	if b.state.HFCPCursor == 0 {
 		// A new bridge relays what's new, not the past.
 		var s struct {
 			Seq int64 `json:"seq"`
 		}
-		if err := b.hcp.do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
+		if err := b.hfcp.do(ctx, "GET", "/sync?limit=1", "", nil, &s); err != nil {
 			return err
 		}
-		b.state.HCPCursor = s.Seq
+		b.state.HFCPCursor = s.Seq
 		if err := b.saveState(); err != nil {
 			return err
 		}
 	}
 	// Find the portals of chats already linked (the server remembers them).
 	for _, chat := range b.Loop.Chats() {
-		var c hcpConv
-		err := b.hcp.do(ctx, "GET", "/bridge/conversations?remote_id="+url.QueryEscape(chat), "", nil, &c)
+		var c hfcpConv
+		err := b.hfcp.do(ctx, "GET", "/bridge/conversations?remote_id="+url.QueryEscape(chat), "", nil, &c)
 		if err == nil {
 			b.remember(chat, c.ID)
 		} else if !isCode(err, "not_found") {
@@ -160,7 +160,7 @@ func (b *Bridge) Run(ctx context.Context) error {
 		go func() { errs <- serveControl(ctx, b, b.cfg.ControlAddr) }()
 	}
 	go func() { errs <- b.loopLoop(ctx) }()
-	go func() { errs <- b.hcpLoop(ctx) }()
+	go func() { errs <- b.hfcpLoop(ctx) }()
 	b.log.Printf("bridging %s to Loop for %s", b.self.Net, b.self.Owner)
 	return <-errs
 }
@@ -189,7 +189,7 @@ func (b *Bridge) chatOf(conv string) string {
 func (b *Bridge) retry(ctx context.Context, what string, fn func() error) error {
 	for wait := 500 * time.Millisecond; ; wait = min(wait*2, 30*time.Second) {
 		err := fn()
-		var he *HCPError
+		var he *HFCPError
 		switch {
 		case err == nil:
 			return nil
@@ -210,7 +210,7 @@ func (b *Bridge) retry(ctx context.Context, what string, fn func() error) error 
 	}
 }
 
-// ===== Loop → HCP =====
+// ===== Loop → HFCP =====
 
 func (b *Bridge) loopLoop(ctx context.Context) error {
 	for {
@@ -248,14 +248,14 @@ func (b *Bridge) fromLoop(ctx context.Context, e Event) error {
 			return err
 		}
 		// Acting as the owner, who keeps the portal's members (§10.4).
-		return b.hcp.do(ctx, "POST", "/conversations/"+conv+"/members", b.self.Owner, map[string]string{"addr": addr}, nil)
+		return b.hfcp.do(ctx, "POST", "/conversations/"+conv+"/members", b.self.Owner, map[string]string{"addr": addr}, nil)
 	case "leave":
 		addr, err := b.addrOf(ctx, e.User)
 		if err != nil {
 			return err
 		}
 		// Addresses contain "/": always escape them in a path.
-		err = b.hcp.do(ctx, "DELETE", "/conversations/"+conv+"/members/"+url.PathEscape(addr), b.self.Owner, nil, nil)
+		err = b.hfcp.do(ctx, "DELETE", "/conversations/"+conv+"/members/"+url.PathEscape(addr), b.self.Owner, nil, nil)
 		if isCode(err, "not_found") {
 			return nil
 		}
@@ -267,9 +267,9 @@ func (b *Bridge) fromLoop(ctx context.Context, e Event) error {
 		}
 		return b.sendIn(ctx, conv, m)
 	}
-	// Edits, deletes and reactions act on an HCP message the server finds
+	// Edits, deletes and reactions act on an HFCP message the server finds
 	// by its remote id.
-	id, err := b.hcpID(ctx, conv, e.Message)
+	id, err := b.hfcpID(ctx, conv, e.Message)
 	if err != nil || id == "" {
 		return err
 	}
@@ -280,13 +280,13 @@ func (b *Bridge) fromLoop(ctx context.Context, e Event) error {
 	switch e.Kind {
 	case "edit":
 		m, _ := b.Loop.Message(e.Message)
-		return b.hcp.do(ctx, "PATCH", "/messages/"+id, who, map[string]any{"body": map[string]string{"text": m.Text}}, nil)
+		return b.hfcp.do(ctx, "PATCH", "/messages/"+id, who, map[string]any{"body": map[string]string{"text": m.Text}}, nil)
 	case "delete":
-		err = b.hcp.do(ctx, "DELETE", "/messages/"+id, who, nil, nil)
+		err = b.hfcp.do(ctx, "DELETE", "/messages/"+id, who, nil, nil)
 	case "react":
-		err = b.hcp.do(ctx, "PUT", "/messages/"+id+"/reactions/"+url.PathEscape(e.Key), who, nil, nil)
+		err = b.hfcp.do(ctx, "PUT", "/messages/"+id+"/reactions/"+url.PathEscape(e.Key), who, nil, nil)
 	case "unreact":
-		err = b.hcp.do(ctx, "DELETE", "/messages/"+id+"/reactions/"+url.PathEscape(e.Key), who, nil, nil)
+		err = b.hfcp.do(ctx, "DELETE", "/messages/"+id+"/reactions/"+url.PathEscape(e.Key), who, nil, nil)
 	}
 	if isCode(err, "not_found") {
 		return nil // already gone
@@ -294,7 +294,7 @@ func (b *Bridge) fromLoop(ctx context.Context, e Event) error {
 	return err
 }
 
-// addrOf is the HCP address for a Loop account: the owner, for the
+// addrOf is the HFCP address for a Loop account: the owner, for the
 // owner's own account, or else the bridged user "loop/<id>" (§10.3), made or
 // refreshed here.
 func (b *Bridge) addrOf(ctx context.Context, id string) (string, error) {
@@ -309,7 +309,7 @@ func (b *Bridge) addrOf(ctx context.Context, id string) (string, error) {
 	// the id after the network's name. Bridged users are shared by every
 	// Loop bridge on the server: the last one to set the name wins.
 	addr := b.self.Net + "/" + id
-	err := b.hcp.do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addr), "", map[string]string{
+	err := b.hfcp.do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addr), "", map[string]string{
 		"display_name": u.Name, "remote_id": id, "remote": "loop:" + id}, nil)
 	return addr, err
 }
@@ -345,8 +345,8 @@ func (b *Bridge) link(ctx context.Context, id, open string) (string, error) {
 	}
 	// The same remote_id again returns the same portal, so this is safe
 	// to repeat.
-	var c hcpConv
-	if err := b.hcp.do(ctx, "POST", "/bridge/conversations", "", in, &c); err != nil {
+	var c hfcpConv
+	if err := b.hfcp.do(ctx, "POST", "/bridge/conversations", "", in, &c); err != nil {
 		return "", err
 	}
 	b.remember(chat.ID, c.ID)
@@ -368,7 +368,7 @@ func (b *Bridge) link(ctx context.Context, id, open string) (string, error) {
 	}
 	for len(batch) > 0 {
 		n := min(len(batch), 100)
-		err := b.hcp.do(ctx, "POST", "/bridge/conversations/"+c.ID+"/import", "", map[string]any{"messages": batch[:n]}, nil)
+		err := b.hfcp.do(ctx, "POST", "/bridge/conversations/"+c.ID+"/import", "", map[string]any{"messages": batch[:n]}, nil)
 		if isCode(err, "conflict.import") {
 			break // live messages came first (a restart after linking): the past stays on Loop
 		}
@@ -385,23 +385,23 @@ func (b *Bridge) link(ctx context.Context, id, open string) (string, error) {
 func (b *Bridge) message(ctx context.Context, conv string, m Message) (map[string]any, error) {
 	in := map[string]any{
 		"txn":    "loop:" + m.ID, // a retry, or a replay after a crash, returns the original
-		"origin": hcpOrigin{Net: b.self.Net, RemoteID: m.ID, RemoteFrom: m.From},
+		"origin": hfcpOrigin{Net: b.self.Net, RemoteID: m.ID, RemoteFrom: m.From},
 		"sent":   m.Sent,
 	}
 	if m.ReplyTo != "" {
-		if id, err := b.hcpID(ctx, conv, m.ReplyTo); err != nil {
+		if id, err := b.hfcpID(ctx, conv, m.ReplyTo); err != nil {
 			return nil, err
 		} else if id != "" {
 			in["reply_to"] = id
 		}
 	}
-	var files []hcpFile
+	var files []hfcpFile
 	for _, f := range m.Files {
-		id, err := b.hcp.upload(ctx, f.Data, f.Mime)
+		id, err := b.hfcp.upload(ctx, f.Data, f.Mime)
 		if err != nil {
 			return nil, err
 		}
-		files = append(files, hcpFile{ID: id, Name: f.Name})
+		files = append(files, hfcpFile{ID: id, Name: f.Name})
 	}
 	switch {
 	case m.Text != "":
@@ -426,15 +426,15 @@ func (b *Bridge) sendIn(ctx context.Context, conv string, m Message) error {
 	if err != nil {
 		return err
 	}
-	return b.hcp.do(ctx, "POST", "/conversations/"+conv+"/messages", who, in, nil)
+	return b.hfcp.do(ctx, "POST", "/conversations/"+conv+"/messages", who, in, nil)
 }
 
-// hcpID finds the HCP message for a Loop message; "" if there is none.
+// hfcpID finds the HFCP message for a Loop message; "" if there is none.
 // The server knows both directions: remote ids of messages that came from
 // Loop, and those the bridge reported with "sent" (sendOut).
-func (b *Bridge) hcpID(ctx context.Context, conv, loopID string) (string, error) {
-	var m hcpMessage
-	err := b.hcp.do(ctx, "GET", "/bridge/messages?conv="+url.QueryEscape(conv)+"&remote_id="+url.QueryEscape(loopID), "", nil, &m)
+func (b *Bridge) hfcpID(ctx context.Context, conv, loopID string) (string, error) {
+	var m hfcpMessage
+	err := b.hfcp.do(ctx, "GET", "/bridge/messages?conv="+url.QueryEscape(conv)+"&remote_id="+url.QueryEscape(loopID), "", nil, &m)
 	if isCode(err, "not_found") {
 		return "", nil
 	}
@@ -446,7 +446,7 @@ func (b *Bridge) hcpID(ctx context.Context, conv, loopID string) (string, error)
 // open answers a bridge.open: the owner typed loop/<target> in New chat.
 // A Loop user's id opens the direct chat with them, a group chat's id
 // joins it; either way the answer names the portal. Anything else is
-// bridge.not_found. hcpd waits for the answer, so this must be quick.
+// bridge.not_found. homewren waits for the answer, so this must be quick.
 func (b *Bridge) open(ctx context.Context, data json.RawMessage) error {
 	var o struct {
 		ID        string    `json:"id"`
@@ -471,7 +471,7 @@ func (b *Bridge) open(ctx context.Context, data json.RawMessage) error {
 	} else if !ok {
 		fail("bridge.not_found", "Nobody and no chat on Loop is called "+o.Target+".")
 	} else if conv, err := b.link(ctx, chat.ID, o.ID); err != nil {
-		var he *HCPError
+		var he *HFCPError
 		if !errors.As(err, &he) || he.Status >= 500 {
 			return err // retried
 		}
@@ -479,31 +479,31 @@ func (b *Bridge) open(ctx context.Context, data json.RawMessage) error {
 	} else {
 		answer["conv"] = conv
 	}
-	err := b.hcp.do(ctx, "POST", "/bridge/opens/"+url.PathEscape(o.ID), "", answer, nil)
+	err := b.hfcp.do(ctx, "POST", "/bridge/opens/"+url.PathEscape(o.ID), "", answer, nil)
 	if isCode(err, "not_found") {
 		return nil // expired meanwhile
 	}
 	return err
 }
 
-// ===== HCP → Loop =====
+// ===== HFCP → Loop =====
 
-func (b *Bridge) hcpLoop(ctx context.Context) error {
+func (b *Bridge) hfcpLoop(ctx context.Context) error {
 	for {
 		var feed struct {
-			Next   int64      `json:"next"`
-			Events []hcpEvent `json:"events"`
+			Next   int64       `json:"next"`
+			Events []hfcpEvent `json:"events"`
 		}
-		after := b.state.HCPCursor
-		err := b.hcp.do(ctx, "GET", fmt.Sprintf("/events?after=%d&timeout=30", after), "", nil, &feed)
+		after := b.state.HFCPCursor
+		err := b.hfcp.do(ctx, "GET", fmt.Sprintf("/events?after=%d&timeout=30", after), "", nil, &feed)
 		if err != nil {
-			var he *HCPError
+			var he *HFCPError
 			if ctx.Err() != nil {
 				return ctx.Err()
 			} else if errors.As(err, &he) && he.Status == 401 {
 				return fmt.Errorf("the server refused the bridge token: %w", err)
 			}
-			b.log.Printf("hcp events: %v", err)
+			b.log.Printf("hfcp events: %v", err)
 			select {
 			case <-time.After(2 * time.Second):
 				continue
@@ -512,13 +512,13 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 			}
 		}
 		for _, ev := range feed.Events {
-			if err := b.retry(ctx, "hcp "+ev.Type, func() error { return b.fromHCP(ctx, ev) }); err != nil {
+			if err := b.retry(ctx, "hfcp "+ev.Type, func() error { return b.fromHFCP(ctx, ev) }); err != nil {
 				return err
 			}
 		}
 		if feed.Next > after {
 			b.mu.Lock()
-			b.state.HCPCursor = feed.Next
+			b.state.HFCPCursor = feed.Next
 			b.mu.Unlock()
 			if err := b.saveState(); err != nil {
 				return err
@@ -527,16 +527,16 @@ func (b *Bridge) hcpLoop(ctx context.Context) error {
 	}
 }
 
-// echo reports messages the bridge itself put into HCP: everything it
+// echo reports messages the bridge itself put into HFCP: everything it
 // sends carries its device (§10.2), and its network's origin.
-func (b *Bridge) echo(m *hcpMessage) bool {
+func (b *Bridge) echo(m *hfcpMessage) bool {
 	return m.From.Device == b.self.Device || (m.Origin != nil && m.Origin.Net == b.self.Net)
 }
 
 // bridged reports whether an address is one of Loop's people at home.
 func (b *Bridge) bridged(addr string) bool { return strings.HasPrefix(addr, b.self.Net+"/") }
 
-func (b *Bridge) fromHCP(ctx context.Context, ev hcpEvent) error {
+func (b *Bridge) fromHFCP(ctx context.Context, ev hfcpEvent) error {
 	chat := b.chatOf(ev.Conv)
 	switch ev.Type {
 	case "bridge.open":
@@ -551,7 +551,7 @@ func (b *Bridge) fromHCP(ctx context.Context, ev hcpEvent) error {
 		b.mu.Unlock()
 		return nil
 	case "msg.new", "msg.edited":
-		var m hcpMessage
+		var m hfcpMessage
 		if err := json.Unmarshal(ev.Data, &m); err != nil {
 			return err
 		}
@@ -565,7 +565,7 @@ func (b *Bridge) fromHCP(ctx context.Context, ev hcpEvent) error {
 			return b.Loop.BridgeEdit(lm.ID, m.Body.Text)
 		}
 	case "msg.deleted":
-		var m hcpMessage
+		var m hfcpMessage
 		json.Unmarshal(ev.Data, &m)
 		if lm, ok := b.Loop.ByNonce(m.ID); ok && chat != "" {
 			return b.Loop.BridgeDelete(lm.ID)
@@ -583,7 +583,7 @@ func (b *Bridge) fromHCP(ctx context.Context, ev hcpEvent) error {
 		if err != nil || loopID == "" {
 			return err
 		}
-		who := r.Addr + " (HCP)"
+		who := r.Addr + " (HFCP)"
 		if u, ok := b.ownAccount(r.Addr); ok {
 			who = u.ID // the owner's own account; an echo of theirs is a no-op
 		}
@@ -592,13 +592,13 @@ func (b *Bridge) fromHCP(ctx context.Context, ev hcpEvent) error {
 	return nil
 }
 
-// loopID is the Loop message an HCP message stands for, if any.
-func (b *Bridge) loopID(ctx context.Context, hcpID string) (string, error) {
-	if lm, ok := b.Loop.ByNonce(hcpID); ok {
+// loopID is the Loop message an HFCP message stands for, if any.
+func (b *Bridge) loopID(ctx context.Context, hfcpID string) (string, error) {
+	if lm, ok := b.Loop.ByNonce(hfcpID); ok {
 		return lm.ID, nil
 	}
-	var m hcpMessage
-	switch err := b.hcp.do(ctx, "GET", "/messages/"+url.PathEscape(hcpID), "", nil, &m); {
+	var m hfcpMessage
+	switch err := b.hfcp.do(ctx, "GET", "/messages/"+url.PathEscape(hfcpID), "", nil, &m); {
 	case isCode(err, "not_found"):
 		return "", nil
 	case err != nil:
@@ -623,7 +623,7 @@ func (b *Bridge) ownAccount(addr string) (User, bool) {
 // when they have one. Everyone else's, other household members' included
 // (labelled relay, §10.6), is posted by the bridge labelled with the
 // sender's display name.
-func (b *Bridge) sendOut(ctx context.Context, conv, chat string, m *hcpMessage) error {
+func (b *Bridge) sendOut(ctx context.Context, conv, chat string, m *hfcpMessage) error {
 	out := Message{Chat: chat, From: "bridge", Name: b.name(ctx, conv, m.From.Addr)}
 	if u, ok := b.ownAccount(m.From.Addr); ok {
 		out.From, out.Name = u.ID, ""
@@ -639,7 +639,7 @@ func (b *Bridge) sendOut(ctx context.Context, conv, chat string, m *hcpMessage) 
 		out.ReplyTo = id
 	}
 	for _, f := range m.Files {
-		data, err := b.hcp.download(ctx, f.URL, maxFile)
+		data, err := b.hfcp.download(ctx, f.URL, maxFile)
 		if err != nil {
 			return b.status(ctx, m.ID, "failed", f.Name+": "+err.Error(), "")
 		}
@@ -661,7 +661,7 @@ func (b *Bridge) status(ctx context.Context, msg, status, reason, remoteID strin
 	if remoteID != "" {
 		body["remote_id"] = remoteID
 	}
-	return b.hcp.do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", body, nil)
+	return b.hfcp.do(ctx, "POST", "/bridge/messages/"+url.PathEscape(msg)+"/status", "", body, nil)
 }
 
 // name is a member's display name, for messages the bridge posts for them.
@@ -670,8 +670,8 @@ func (b *Bridge) name(ctx context.Context, conv, addr string) string {
 	c := b.convs[conv]
 	b.mu.Unlock()
 	if c == nil {
-		c = &hcpConv{}
-		if err := b.hcp.do(ctx, "GET", "/conversations/"+conv, "", nil, c); err != nil {
+		c = &hfcpConv{}
+		if err := b.hfcp.do(ctx, "GET", "/conversations/"+conv, "", nil, c); err != nil {
 			return addr
 		}
 		b.mu.Lock()

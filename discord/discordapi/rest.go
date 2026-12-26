@@ -26,7 +26,7 @@ import (
 const DefaultAPI = "https://discord.com/api/v10"
 
 // UserAgent is the form Discord asks bots to send.
-const UserAgent = "DiscordBot (hcp-bridges/discord, 0.1)"
+const UserAgent = "DiscordBot (homewren-bridges/discord, 0.1)"
 
 // REST is a Discord REST client for one bot token.
 type REST struct {

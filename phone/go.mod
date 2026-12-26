@@ -1,4 +1,4 @@
-module hcp-bridges/phone
+module homewren-bridges/phone
 
 go 1.26
 

@@ -15,15 +15,15 @@ package loopback
 // Two kinds of methods, and the difference is the whole point:
 //   - What *people on the network* do (Post, Edit, …) is appended to Log,
 //     the network's event stream. The bridge reads it after a cursor, the
-//     way it reads HCP's feed, so nothing is missed across a restart.
+//     way it reads HFCP's feed, so nothing is missed across a restart.
 //   - What *the bridge* does (BridgePost, …) is not logged: a real network
 //     wouldn't echo the bridge's own actions back as news, and if it did the
-//     bridge would have to drop them, as it drops its own echoes from HCP.
+//     bridge would have to drop them, as it drops its own echoes from HFCP.
 //
-// BridgePost takes a nonce (the HCP message id) and returns the existing
+// BridgePost takes a nonce (the HFCP message id) and returns the existing
 // message for a nonce it has seen, like Discord's enforce_nonce. That makes
 // relaying idempotent without the bridge keeping a table: after a crash it
-// can relay the same HCP event again and nothing is duplicated.
+// can relay the same HFCP event again and nothing is duplicated.
 
 import (
 	"context"
@@ -38,7 +38,7 @@ import (
 	"time"
 )
 
-// User is an account on the network. Account, when set, is the HCP address
+// User is an account on the network. Account, when set, is the HFCP address
 // of the bridge's owner: this is the owner's own account on Loop, so the
 // bridge shows its messages as the owner's, not as a stranger's.
 type User struct {
@@ -398,7 +398,7 @@ func (n *Network) BridgePost(m Message, nonce string) (Message, error) {
 	return m, n.save()
 }
 
-// ByNonce finds what the bridge posted for an HCP message.
+// ByNonce finds what the bridge posted for an HFCP message.
 func (n *Network) ByNonce(nonce string) (Message, bool) {
 	n.mu.Lock()
 	defer n.mu.Unlock()

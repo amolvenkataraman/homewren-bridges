@@ -1,6 +1,6 @@
-# HCP bridges
+# HFCP bridges
 
-Bridges connect an HCP household server to other networks through the
+Bridges connect an HFCP household server to other networks through the
 Bridges profile (spec §10). Each is a separate program with its own folder
 and Go module, serves one owner, and only talks to the server over its API.
 
@@ -12,8 +12,8 @@ and Go module, serves one owner, and only talks to the server over its API.
 | [`conformance`](conformance/README.md) | Checks that a bridge behaves as the spec says |
 | `bots/lists` | A small bot, as an example |
 
-Matrix is not here any more: it is built into `hcpd` (spec §10.10,
-`hcpd bridge matrix` to run it apart). The old gateway is in this
+Matrix is not here any more: it is built into `homewren` (spec §10.10,
+`homewren bridge matrix` to run it apart). The old gateway is in this
 repository's history.
 
 Licence: AGPL-3.0-or-later.

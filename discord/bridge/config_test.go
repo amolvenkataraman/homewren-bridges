@@ -9,17 +9,17 @@ import (
 	"strings"
 	"testing"
 
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/state"
 )
 
 // A config from the address-range model (made-up values) still loads:
 // "admins" and links' "owner" are ignored. Unknown fields still fail.
 func TestLoadOldConfig(t *testing.T) {
-	t.Setenv("HCP_BRIDGE_TOKEN", "hcp_bridge_made_up")
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN", "hfcp_bridge_made_up")
 	t.Setenv("DISCORD_BOT_TOKEN", "made-up-bot-token")
 	dir := t.TempDir()
 	old := filepath.Join(dir, "old.json")
-	os.WriteFile(old, []byte(`{"hcp_url": "http://127.0.0.1:1/v1", "state": "s.json", "admins": ["dave"],
+	os.WriteFile(old, []byte(`{"hfcp_url": "http://127.0.0.1:1/v1", "state": "s.json", "admins": ["dave"],
 		"links": [{"channel": "111111111111111111", "owner": "dave"}]}`), 0o600)
 	c, err := LoadConfig(old)
 	if err != nil {
@@ -29,12 +29,12 @@ func TestLoadOldConfig(t *testing.T) {
 		t.Fatalf("config %+v", c)
 	}
 	empty := filepath.Join(dir, "empty-links.json")
-	os.WriteFile(empty, []byte(`{"hcp_url": "http://127.0.0.1:1/v1", "admins": ["dave"], "links": []}`), 0o600)
+	os.WriteFile(empty, []byte(`{"hfcp_url": "http://127.0.0.1:1/v1", "admins": ["dave"], "links": []}`), 0o600)
 	if _, err := LoadConfig(empty); err != nil {
 		t.Fatal(err)
 	}
 	bad := filepath.Join(dir, "bad.json")
-	os.WriteFile(bad, []byte(`{"hcp_url": "http://127.0.0.1:1/v1", "prefix": "dc."}`), 0o600)
+	os.WriteFile(bad, []byte(`{"hfcp_url": "http://127.0.0.1:1/v1", "prefix": "dc."}`), 0o600)
 	if _, err := LoadConfig(bad); err == nil {
 		t.Fatal("an unknown field loaded")
 	}
@@ -43,12 +43,12 @@ func TestLoadOldConfig(t *testing.T) {
 // A second bridge on the same state fails at once, saying why; once the
 // first is closed, it can start.
 func TestSingleInstance(t *testing.T) {
-	cfg := Config{HCPURL: "http://127.0.0.1:1/v1", HCPToken: "t", DiscordToken: "d", State: filepath.Join(t.TempDir(), "state.json")}
+	cfg := Config{HFCPURL: "http://127.0.0.1:1/v1", HFCPToken: "t", DiscordToken: "d", State: filepath.Join(t.TempDir(), "state.json")}
 	first, err := New(cfg, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := New(cfg, nil); !errors.Is(err, state.ErrLocked) || !strings.Contains(err.Error(), "in use by another hcp-discord") {
+	if _, err := New(cfg, nil); !errors.Is(err, state.ErrLocked) || !strings.Contains(err.Error(), "in use by another homewren-discord") {
 		t.Fatalf("second instance: %v", err)
 	}
 	first.Close()
@@ -65,18 +65,18 @@ func TestSingleInstance(t *testing.T) {
 func TestTokenFiles(t *testing.T) {
 	dir := t.TempDir()
 	cfg := filepath.Join(dir, "c.json")
-	os.WriteFile(cfg, []byte(`{"hcp_url": "http://127.0.0.1:1/v1"}`), 0o600)
-	hcpFile, dcFile := filepath.Join(dir, "hcp-token"), filepath.Join(dir, "discord-token")
-	os.WriteFile(hcpFile, []byte("hcp_bridge_from_file\n"), 0o600)
+	os.WriteFile(cfg, []byte(`{"hfcp_url": "http://127.0.0.1:1/v1"}`), 0o600)
+	hfcpFile, dcFile := filepath.Join(dir, "hfcp-token"), filepath.Join(dir, "discord-token")
+	os.WriteFile(hfcpFile, []byte("hfcp_bridge_from_file\n"), 0o600)
 	os.WriteFile(dcFile, []byte("discord-from-file\n"), 0o600)
 
-	t.Setenv("HCP_BRIDGE_TOKEN", "")
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN", "")
 	t.Setenv("DISCORD_BOT_TOKEN", "")
-	t.Setenv("HCP_BRIDGE_TOKEN_FILE", hcpFile)
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN_FILE", hfcpFile)
 	t.Setenv("DISCORD_BOT_TOKEN_FILE", dcFile)
 	c, err := LoadConfig(cfg)
-	if err != nil || c.HCPToken != "hcp_bridge_from_file" || c.DiscordToken != "discord-from-file" {
-		t.Fatalf("from files: %q %q %v", c.HCPToken, c.DiscordToken, err)
+	if err != nil || c.HFCPToken != "hfcp_bridge_from_file" || c.DiscordToken != "discord-from-file" {
+		t.Fatalf("from files: %q %q %v", c.HFCPToken, c.DiscordToken, err)
 	}
 
 	t.Setenv("DISCORD_BOT_TOKEN_FILE", filepath.Join(dir, "missing"))
@@ -111,10 +111,10 @@ func TestTokenFiles(t *testing.T) {
 	}
 
 	// The environment alone still works, as before.
-	t.Setenv("HCP_BRIDGE_TOKEN_FILE", "")
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN_FILE", "")
 	t.Setenv("DISCORD_BOT_TOKEN_FILE", "")
-	t.Setenv("HCP_BRIDGE_TOKEN", "hcp_bridge_env")
-	if c, err := LoadConfig(cfg); err != nil || c.HCPToken != "hcp_bridge_env" || c.DiscordToken != "from-env" {
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN", "hfcp_bridge_env")
+	if c, err := LoadConfig(cfg); err != nil || c.HFCPToken != "hfcp_bridge_env" || c.DiscordToken != "from-env" {
 		t.Fatalf("from the environment: %+v %v", c, err)
 	}
 }

@@ -8,7 +8,7 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/bridge"
+	"homewren-bridges/discord/bridge"
 )
 
 // texts lists what arrived from Discord in a conversation, in order.
@@ -154,11 +154,11 @@ func TestCatchUpNewSession(t *testing.T) {
 	}
 }
 
-// hcpd goes away while the Discord connection stays up, and the events
+// homewren goes away while the Discord connection stays up, and the events
 // said meanwhile never reach the bridge (its queue overflowed and Discord
-// didn't replay). When hcpd is back, a catch-up brings them, with no new
+// didn't replay). When homewren is back, a catch-up brings them, with no new
 // session.
-func TestCatchUpWhenHCPDReturns(t *testing.T) {
+func TestCatchUpWhenHomewrenReturns(t *testing.T) {
 	shortRetries(t)
 	r := newRig(t)
 	general := r.fake.AddChannel("general")
@@ -186,7 +186,7 @@ func TestCatchUpWhenHCPDReturns(t *testing.T) {
 
 // The settings load from the config file, with their defaults.
 func TestCatchUpConfig(t *testing.T) {
-	t.Setenv("HCP_BRIDGE_TOKEN", "hcp_bridge_made_up")
+	t.Setenv("HOMEWREN_BRIDGE_TOKEN", "hfcp_bridge_made_up")
 	t.Setenv("DISCORD_BOT_TOKEN", "made-up")
 	dir := t.TempDir()
 	write := func(body string) string {
@@ -196,16 +196,16 @@ func TestCatchUpConfig(t *testing.T) {
 		}
 		return p
 	}
-	c, err := bridge.LoadConfig(write(`{"hcp_url": "http://127.0.0.1:1/v1"}`))
+	c, err := bridge.LoadConfig(write(`{"hfcp_url": "http://127.0.0.1:1/v1"}`))
 	if err != nil || time.Duration(c.CatchUpMaxAge) != 72*time.Hour || c.CatchUpMaxMessages != 1000 {
 		t.Fatalf("defaults: %v %d %v", time.Duration(c.CatchUpMaxAge), c.CatchUpMaxMessages, err)
 	}
-	c, err = bridge.LoadConfig(write(`{"hcp_url": "http://127.0.0.1:1/v1", "catchup_max_age": "6h30m", "catchup_max_messages": 250}`))
+	c, err = bridge.LoadConfig(write(`{"hfcp_url": "http://127.0.0.1:1/v1", "catchup_max_age": "6h30m", "catchup_max_messages": 250}`))
 	if err != nil || time.Duration(c.CatchUpMaxAge) != 6*time.Hour+30*time.Minute || c.CatchUpMaxMessages != 250 {
 		t.Fatalf("set: %v %d %v", time.Duration(c.CatchUpMaxAge), c.CatchUpMaxMessages, err)
 	}
 	for _, bad := range []string{`"catchup_max_age": 72`, `"catchup_max_age": "three days"`, `"catchup_max_messages": -1`} {
-		if _, err := bridge.LoadConfig(write(`{"hcp_url": "http://127.0.0.1:1/v1", ` + bad + `}`)); err == nil {
+		if _, err := bridge.LoadConfig(write(`{"hfcp_url": "http://127.0.0.1:1/v1", ` + bad + `}`)); err == nil {
 			t.Errorf("%s loaded", bad)
 		}
 	}

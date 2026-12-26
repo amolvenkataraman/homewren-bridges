@@ -2,7 +2,7 @@
 
 package main
 
-// A small client for the parts of the HCP client API a bot uses (spec §7,
+// A small client for the parts of the HFCP client API a bot uses (spec §7,
 // §8, §11): a bearer token, JSON in and out, the long-poll event feed, and
 // patient retries when the server says rate_limited.
 
@@ -21,11 +21,11 @@ import (
 
 type client struct {
 	base  string // the API base from discovery, such as https://chat.home.example/v1
-	token string // hcp_bot_…
+	token string // hfcp_bot_…
 	http  *http.Client
 }
 
-// apiError is an HCP error (spec §9).
+// apiError is an HFCP error (spec §9).
 type apiError struct {
 	Status     int
 	Code       string `json:"code"`
@@ -33,7 +33,7 @@ type apiError struct {
 	RetryAfter int    `json:"retry_after"`
 }
 
-func (e *apiError) Error() string { return fmt.Sprintf("hcp %d %s: %s", e.Status, e.Code, e.Message) }
+func (e *apiError) Error() string { return fmt.Sprintf("hfcp %d %s: %s", e.Status, e.Code, e.Message) }
 
 func isCode(err error, code string) bool {
 	var e *apiError

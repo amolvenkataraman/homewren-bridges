@@ -8,11 +8,11 @@ import (
 	"fmt"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
 )
 
-// transient reports a failure worth trying again later: hcpd or Discord
+// transient reports a failure worth trying again later: homewren or Discord
 // didn't answer, or answered with a server error or a rate limit, after
 // the clients' own retries.
 func transient(err error) bool {
@@ -20,7 +20,7 @@ func transient(err error) bool {
 	if err == nil || errors.As(err, &g) || errors.Is(err, context.Canceled) {
 		return false
 	}
-	return hcp.Transient(err) || discordapi.Transient(err)
+	return hfcp.Transient(err) || discordapi.Transient(err)
 }
 
 // gaveUp is a transient failure persist stopped trying: both services
@@ -31,11 +31,11 @@ type gaveUp struct {
 }
 
 func (g *gaveUp) Error() string {
-	return fmt.Sprintf("%v (gave up after %d tries while hcpd and Discord answered)", g.err, g.tries)
+	return fmt.Sprintf("%v (gave up after %d tries while homewren and Discord answered)", g.err, g.tries)
 }
 func (g *gaveUp) Unwrap() error { return g.err }
 
-// poisonTries is how often an event may fail transiently while hcpd and
+// poisonTries is how often an event may fail transiently while homewren and
 // Discord both answer before persist gives up on it.
 const poisonTries = 5
 
@@ -48,7 +48,7 @@ func (b *Bridge) minBackoff() time.Duration {
 
 // persist runs f until it succeeds, fails for good, or ctx ends. A
 // transient failure is tried again with backoff (doubling, at most a
-// minute apart) for as long as hcpd or Discord is down, however long that
+// minute apart) for as long as homewren or Discord is down, however long that
 // is: events wait in order rather than being dropped. If both answer and f
 // still fails transiently poisonTries times, persist returns a *gaveUp, so
 // one bad event can't hold up the rest for ever.
@@ -77,7 +77,7 @@ func (b *Bridge) persist(ctx context.Context, what string, f func() error) error
 	}
 }
 
-// healthy reports whether hcpd and Discord both answer.
+// healthy reports whether homewren and Discord both answer.
 func (b *Bridge) healthy(ctx context.Context) bool {
-	return b.hcp.Ping(ctx) == nil && b.dc.Ping(ctx) == nil
+	return b.hfcp.Ping(ctx) == nil && b.dc.Ping(ctx) == nil
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-package hcp
+package hfcp
 
 import (
 	"context"
@@ -82,20 +82,20 @@ func TestRequestTimeouts(t *testing.T) {
 }
 
 // The default clients bound connects and TLS handshakes; Discord's also
-// bounds headers and whole requests. hcpd's has no overall timeout (the
+// bounds headers and whole requests. homewren's has no overall timeout (the
 // long-poll).
 func TestDefaultClient(t *testing.T) {
 	c := NewHTTPClient()
 	tr := c.Transport.(*http.Transport)
 	if c.Timeout != 0 || tr.ResponseHeaderTimeout != 0 || tr.TLSHandshakeTimeout == 0 || tr.DialContext == nil {
-		t.Fatalf("hcpd client %+v", c)
+		t.Fatalf("homewren client %+v", c)
 	}
 	if (&Client{}).http() == http.DefaultClient {
 		t.Fatal("http.DefaultClient used")
 	}
 }
 
-// A refused connection is tried again with backoff; hcpd coming back
+// A refused connection is tried again with backoff; homewren coming back
 // within the retry window means success. Past the window the caller gets a
 // NetError, which is Transient.
 func TestRetryNetworkErrors(t *testing.T) {
@@ -116,7 +116,7 @@ func TestRetryNetworkErrors(t *testing.T) {
 	if err := c.Ping(context.Background()); !Transient(err) {
 		t.Fatalf("ping while down: %v", err)
 	}
-	// hcpd comes back while the client is still trying.
+	// homewren comes back while the client is still trying.
 	go func() {
 		time.Sleep(150 * time.Millisecond)
 		l, err := net.Listen("tcp", addr)
@@ -130,7 +130,7 @@ func TestRetryNetworkErrors(t *testing.T) {
 	}()
 	var out struct{ OK bool }
 	if err := c.Do(context.Background(), "GET", "/bridge", "", nil, &out); err != nil || !out.OK {
-		t.Fatalf("after hcpd came back: %v", err)
+		t.Fatalf("after homewren came back: %v", err)
 	}
 	if err := c.Ping(context.Background()); err != nil {
 		t.Fatalf("ping: %v", err)

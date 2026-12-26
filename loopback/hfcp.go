@@ -2,8 +2,8 @@
 
 package loopback
 
-// A small client for the HCP API as a bridge uses it (spec §7, §8, §10):
-// the bridge token, HCP-Act-As, uploads and downloads, and patient retries
+// A small client for the HFCP API as a bridge uses it (spec §7, §8, §10):
+// the bridge token, HFCP-Act-As, uploads and downloads, and patient retries
 // on rate_limited (wait retry_after, send the same request again: the txn
 // in it makes that safe).
 
@@ -20,29 +20,29 @@ import (
 	"time"
 )
 
-type hcpClient struct {
+type hfcpClient struct {
 	base  string // the API base, such as https://chat.home.example/v1
-	token string // hcp_bridge_…
+	token string // hfcp_bridge_…
 	http  *http.Client
 }
 
-// HCPError is an HCP protocol error (spec §9).
-type HCPError struct {
+// HFCPError is an HFCP protocol error (spec §9).
+type HFCPError struct {
 	Status     int
 	Code       string `json:"code"`
 	Message    string `json:"message"`
 	RetryAfter int    `json:"retry_after"`
 }
 
-func (e *HCPError) Error() string { return fmt.Sprintf("hcp %d %s: %s", e.Status, e.Code, e.Message) }
+func (e *HFCPError) Error() string { return fmt.Sprintf("hfcp %d %s: %s", e.Status, e.Code, e.Message) }
 
 func isCode(err error, code string) bool {
-	var e *HCPError
+	var e *HFCPError
 	return errors.As(err, &e) && e.Code == code
 }
 
 // do sends JSON (or raw bytes with ctype), acting as actAs when set.
-func (c *hcpClient) do(ctx context.Context, method, path, actAs string, in, out any) error {
+func (c *hfcpClient) do(ctx context.Context, method, path, actAs string, in, out any) error {
 	var body []byte
 	ctype := "application/json"
 	switch v := in.(type) {
@@ -65,7 +65,7 @@ func (c *hcpClient) do(ctx context.Context, method, path, actAs string, in, out 
 			req.Header.Set("Content-Type", ctype)
 		}
 		if actAs != "" {
-			req.Header.Set("HCP-Act-As", actAs)
+			req.Header.Set("HFCP-Act-As", actAs)
 		}
 		res, err := c.http.Do(req)
 		if err != nil {
@@ -77,7 +77,7 @@ func (c *hcpClient) do(ctx context.Context, method, path, actAs string, in, out 
 			return err
 		}
 		if res.StatusCode >= 400 {
-			var eb struct{ Error HCPError }
+			var eb struct{ Error HFCPError }
 			json.Unmarshal(b, &eb)
 			e := &eb.Error
 			e.Status = res.StatusCode
@@ -109,7 +109,7 @@ type rawBody struct {
 
 // upload stores a file as the bridge (POST /media); it may then send it as
 // anyone it acts as.
-func (c *hcpClient) upload(ctx context.Context, data []byte, ctype string) (string, error) {
+func (c *hfcpClient) upload(ctx context.Context, data []byte, ctype string) (string, error) {
 	if ctype == "" {
 		ctype = "application/octet-stream"
 	}
@@ -120,15 +120,15 @@ func (c *hcpClient) upload(ctx context.Context, data []byte, ctype string) (stri
 	return f.ID, err
 }
 
-// download fetches a file from the HCP server, and nowhere else.
-func (c *hcpClient) download(ctx context.Context, raw string, limit int64) ([]byte, error) {
+// download fetches a file from the HFCP server, and nowhere else.
+func (c *hfcpClient) download(ctx context.Context, raw string, limit int64) ([]byte, error) {
 	u, err := url.Parse(raw)
 	if err != nil {
 		return nil, err
 	}
 	base, _ := url.Parse(c.base)
 	if u.Scheme != base.Scheme || u.Host != base.Host {
-		return nil, fmt.Errorf("refusing to fetch %s: not the HCP server", u.Host)
+		return nil, fmt.Errorf("refusing to fetch %s: not the HFCP server", u.Host)
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", raw, nil)
 	if err != nil {
@@ -152,27 +152,27 @@ func (c *hcpClient) download(ctx context.Context, raw string, limit int64) ([]by
 
 // --- the wire objects the bridge reads ---
 
-type hcpEvent struct {
+type hfcpEvent struct {
 	Seq  int64           `json:"seq"`
 	Type string          `json:"type"`
 	Conv string          `json:"conv"`
 	Data json.RawMessage `json:"data"`
 }
 
-type hcpOrigin struct {
+type hfcpOrigin struct {
 	Net        string `json:"net"`
 	RemoteID   string `json:"remote_id,omitempty"`
 	RemoteFrom string `json:"remote_from,omitempty"`
 }
 
-type hcpFile struct {
+type hfcpFile struct {
 	ID   string `json:"id"`
 	Name string `json:"name,omitempty"`
 	Mime string `json:"mime,omitempty"`
 	URL  string `json:"url,omitempty"`
 }
 
-type hcpMessage struct {
+type hfcpMessage struct {
 	ID   string `json:"id"`
 	From struct {
 		Addr   string `json:"addr"`
@@ -181,13 +181,13 @@ type hcpMessage struct {
 	Body *struct {
 		Text string `json:"text"`
 	} `json:"body"`
-	ReplyTo *string    `json:"reply_to"`
-	Files   []hcpFile  `json:"files"`
-	Origin  *hcpOrigin `json:"origin"`
-	Deleted bool       `json:"deleted"`
+	ReplyTo *string     `json:"reply_to"`
+	Files   []hfcpFile  `json:"files"`
+	Origin  *hfcpOrigin `json:"origin"`
+	Deleted bool        `json:"deleted"`
 }
 
-type hcpConv struct {
+type hfcpConv struct {
 	ID      string `json:"id"`
 	Members []struct {
 		Addr        string `json:"addr"`
@@ -195,10 +195,10 @@ type hcpConv struct {
 	} `json:"members"`
 }
 
-// hcpBridge is GET /bridge (§10.1): the bridge's network, its owner (the
+// hfcpBridge is GET /bridge (§10.1): the bridge's network, its owner (the
 // one person it works for), its own user (*loop/<owner>) and the device
 // its sends carry.
-type hcpBridge struct {
+type hfcpBridge struct {
 	ID     string `json:"id"`
 	Net    string `json:"net"`
 	Owner  string `json:"owner"`

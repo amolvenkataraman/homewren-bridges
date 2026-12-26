@@ -12,9 +12,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/bridge"
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/fakediscord"
+	"homewren-bridges/discord/bridge"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/fakediscord"
 )
 
 type msg struct {
@@ -105,7 +105,7 @@ func (w testLog) Write(b []byte) (int, error) {
 }
 
 func newRig(t *testing.T) *rig {
-	r := &rig{t: t, s: startHCPD(t)}
+	r := &rig{t: t, s: startHomewren(t)}
 	r.alice = r.s.login("alice", "alice-password")
 	r.alice.must("PATCH", "/me", map[string]string{"display_name": "Alice"}, nil)
 	r.bob = r.s.register("bob")
@@ -125,8 +125,8 @@ func newRig(t *testing.T) *rig {
 	r.fake = fakediscord.New()
 	t.Cleanup(r.fake.Close)
 	r.cfg = bridge.Config{
-		HCPURL:       r.s.base + "/v1",
-		HCPToken:     reg.Token,
+		HFCPURL:      r.s.base + "/v1",
+		HFCPToken:    reg.Token,
 		DiscordToken: r.fake.Token,
 		DiscordAPI:   r.fake.API(),
 		DiscordCDN:   []string{r.fake.CDN()},
@@ -172,7 +172,7 @@ func (r *rig) start() {
 	})
 }
 
-// The whole bridge against a real hcpd and a fake Discord.
+// The whole bridge against a real homewren and a fake Discord.
 func TestBridgeEndToEnd(t *testing.T) {
 	r := newRig(t)
 	general := r.fake.AddChannel("general")
@@ -214,7 +214,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 	}
 	r.alice.must("POST", "/conversations/"+portal.ID+"/members", map[string]string{"addr": "bob"}, nil)
 
-	// Discord → HCP: Charlie (nickname "Chaz") speaks; a bridged user appears.
+	// Discord → HFCP: Charlie (nickname "Chaz") speaks; a bridged user appears.
 	charlie := r.fake.NewUser("charlie", "Charlie")
 	dave := r.fake.NewUser("dave", "Dave")
 	d1 := r.fake.Say(general.ID, charlie, "hello from Discord <@"+dave.ID+">", fakediscord.Nick("Chaz"), fakediscord.Mention(dave))
@@ -240,7 +240,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 		t.Fatalf("bridged member: %+v", portal.Members)
 	}
 
-	// HCP → Discord through the webhook, under Alice's name, pinging nobody.
+	// HFCP → Discord through the webhook, under Alice's name, pinging nobody.
 	var a1 msg
 	r.alice.must("POST", "/conversations/"+portal.ID+"/messages", map[string]any{"txn": "a1", "type": "msg.text", "body": map[string]string{"text": "hi Chaz @everyone"}}, &a1)
 	var da1 discordapi.Message
@@ -282,7 +282,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 		return m.Edited && m.text() == "hello, edited on Discord"
 	})
 	r.alice.must("PATCH", "/messages/"+a1.ID, map[string]any{"body": map[string]string{"text": "hi Chaz (edited at home)"}}, nil)
-	waitFor(t, "HCP edit on Discord", func() bool {
+	waitFor(t, "HFCP edit on Discord", func() bool {
 		dm, _ := r.fake.Message(da1.ID)
 		return dm.Content == "hi Chaz (edited at home)"
 	})
@@ -377,7 +377,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 		return m.Deleted && m.Body == nil
 	})
 	r.alice.must("DELETE", "/messages/"+a1.ID, nil, nil)
-	waitFor(t, "HCP delete on Discord", func() bool { _, ok := r.fake.Message(da1.ID); return !ok })
+	waitFor(t, "HFCP delete on Discord", func() bool { _, ok := r.fake.Message(da1.ID); return !ok })
 
 	// A dropped Gateway connection resumes, and what was said meanwhile arrives once.
 	r.fake.Kick()
@@ -495,7 +495,7 @@ func TestBridgeEndToEnd(t *testing.T) {
 	}
 }
 
-// Without Manage Webhooks the bot posts HCP messages itself, prefixed with
+// Without Manage Webhooks the bot posts HFCP messages itself, prefixed with
 // the sender's name, and edits and deletes still cross.
 func TestBridgeWithoutWebhooks(t *testing.T) {
 	r := newRig(t)

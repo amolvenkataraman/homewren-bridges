@@ -17,7 +17,7 @@ import (
 	"github.com/emiago/sipgo/sip"
 	"github.com/pion/rtp"
 
-	"hcp-bridges/phone/audio"
+	"homewren-bridges/phone/audio"
 )
 
 // Kinds of Event.

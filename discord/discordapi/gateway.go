@@ -261,7 +261,7 @@ func (g *Gateway) session(ctx context.Context) error {
 		err = send(map[string]any{"op": OpIdentify, "d": map[string]any{
 			"token":      g.REST.Token,
 			"intents":    g.Intents | g.Optional,
-			"properties": map[string]string{"os": "linux", "browser": "hcp-bridges", "device": "hcp-bridges"},
+			"properties": map[string]string{"os": "linux", "browser": "homewren-bridges", "device": "homewren-bridges"},
 		}})
 	}
 	if err != nil {

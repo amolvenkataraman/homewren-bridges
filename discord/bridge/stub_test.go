@@ -15,14 +15,14 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/bridge"
-	"hcp-bridges/discord/fakediscord"
+	"homewren-bridges/discord/bridge"
+	"homewren-bridges/discord/fakediscord"
 )
 
-// stubHCP is just enough of an HCP server for the bridge's open-chat and DM
-// paths, without hcpd: it hands out bridge.open events and records what the
-// bridge does. The end-to-end tests check the same against a real hcpd.
-type stubHCP struct {
+// stubHFCP is just enough of an HFCP server for the bridge's open-chat and DM
+// paths, without homewren: it hands out bridge.open events and records what the
+// bridge does. The end-to-end tests check the same against a real homewren.
+type stubHFCP struct {
 	srv *httptest.Server
 
 	mu      sync.Mutex
@@ -35,8 +35,8 @@ type stubHCP struct {
 	members map[string][]map[string]string // conv → members
 }
 
-func newStubHCP(t *testing.T) *stubHCP {
-	s := &stubHCP{answers: map[string]map[string]any{}, convs: map[string]map[string]any{}, users: map[string]map[string]any{}, members: map[string][]map[string]string{}}
+func newStubHFCP(t *testing.T) *stubHFCP {
+	s := &stubHFCP{answers: map[string]map[string]any{}, convs: map[string]map[string]any{}, users: map[string]map[string]any{}, members: map[string][]map[string]string{}}
 	j := func(w http.ResponseWriter, code int, v any) {
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(code)
@@ -106,7 +106,7 @@ func newStubHCP(t *testing.T) *stubHCP {
 	})
 	mux.HandleFunc("POST /v1/conversations/{id}/messages", func(w http.ResponseWriter, r *http.Request) {
 		b := body(r)
-		b["as"], b["conv"] = r.Header.Get("HCP-Act-As"), r.PathValue("id")
+		b["as"], b["conv"] = r.Header.Get("HFCP-Act-As"), r.PathValue("id")
 		s.mu.Lock()
 		s.sent = append(s.sent, b)
 		n := len(s.sent)
@@ -128,14 +128,14 @@ func newStubHCP(t *testing.T) *stubHCP {
 	return s
 }
 
-func (s *stubHCP) open(id, target string, expires time.Time) {
+func (s *stubHFCP) open(id, target string, expires time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = append(s.events, map[string]any{"seq": len(s.events) + 1, "type": "bridge.open", "conv": nil,
 		"data": map[string]any{"id": id, "target": target, "addr": "discord/" + target, "by": "alice", "expires_at": expires.Format(time.RFC3339)}})
 }
 
-func (s *stubHCP) answer(t *testing.T, id string) map[string]any {
+func (s *stubHFCP) answer(t *testing.T, id string) map[string]any {
 	t.Helper()
 	var a map[string]any
 	waitFor(t, "the answer to "+id, func() bool {
@@ -157,7 +157,7 @@ func errCode(a map[string]any) string {
 // Open-chat and DMs against the stub: the answers, the portals' shapes,
 // invited_by on a stranger's first DM, and relays_household.
 func TestOpenChatStub(t *testing.T) {
-	h := newStubHCP(t)
+	h := newStubHFCP(t)
 	fake := fakediscord.New()
 	t.Cleanup(fake.Close)
 	general := fake.AddChannel("general")
@@ -165,7 +165,7 @@ func TestOpenChatStub(t *testing.T) {
 	eve := fake.NewStranger("eve", "Eve")
 	frank := fake.NewUser("frank", "Frank")
 	b, err := bridge.New(bridge.Config{
-		HCPURL: h.srv.URL + "/v1", HCPToken: "hcp_bridge_test", DiscordToken: fake.Token,
+		HFCPURL: h.srv.URL + "/v1", HFCPToken: "hfcp_bridge_test", DiscordToken: fake.Token,
 		DiscordAPI: fake.API(), DiscordCDN: []string{fake.CDN()},
 		State: filepath.Join(t.TempDir(), "state.json"), MinBackoff: 20 * time.Millisecond,
 	}, log.New(testLog{t}, "bridge: ", 0))
@@ -239,7 +239,7 @@ func TestOpenChatStub(t *testing.T) {
 	}
 	h.mu.Unlock()
 
-	// HCP → the DM: the bot posts the owner's text plain; anyone else's
+	// HFCP → the DM: the bot posts the owner's text plain; anyone else's
 	// (not normally in a direct portal) with their name in front.
 	conv := "c_" + dm.ID
 	h.mu.Lock()
@@ -260,7 +260,7 @@ func TestOpenChatStub(t *testing.T) {
 }
 
 // msg puts a household member's message into the feed.
-func (s *stubHCP) msg(conv, id, from, text string) {
+func (s *stubHFCP) msg(conv, id, from, text string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.events = append(s.events, map[string]any{"seq": len(s.events) + 1, "type": "msg.new", "conv": conv,

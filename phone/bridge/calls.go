@@ -15,13 +15,13 @@ import (
 
 	"github.com/pion/rtp"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/hcp"
-	"hcp-bridges/phone/numbers"
-	"hcp-bridges/phone/sipline"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/hfcp"
+	"homewren-bridges/phone/numbers"
+	"homewren-bridges/phone/sipline"
 )
 
-// phoneCall is one connection to the far side and the HCP calls that carry
+// phoneCall is one connection to the far side and the HFCP calls that carry
 // it: one, or two while it is being handed over. The connection to the
 // phone company stays the same all through; only where its audio goes
 // changes. Everything but the audio itself happens in run.
@@ -31,12 +31,12 @@ type phoneCall struct {
 	number string
 	codec  audio.Codec
 
-	inbox   chan hcp.Call
+	inbox   chan hfcp.Call
 	reports chan func(context.Context)
 
 	// run's own:
 	calls    []*side // live ones, oldest first
-	last     hcp.Call
+	last     hfcp.Call
 	up       time.Time // when the far side was connected
 	ringing  bool      // the far side rings, without a sound of its own
 	vmAt     time.Time // when voicemail picks up, if nobody has
@@ -54,9 +54,9 @@ type phoneCall struct {
 	route atomic.Pointer[route]
 }
 
-// side is one HCP call.
+// side is one HFCP call.
 type side struct {
-	call hcp.Call
+	call hfcp.Call
 	ep   *endpoint
 }
 
@@ -67,10 +67,10 @@ type route struct {
 	vm     *voicemail // listens to the far side
 }
 
-func theirs(c hcp.Call) bool { return c.By == c.Remote.Addr } // the far side's call, or one passed on
+func theirs(c hfcp.Call) bool { return c.By == c.Remote.Addr } // the far side's call, or one passed on
 
 // onCall takes in news of a call from the event feed.
-func (b *Bridge) onCall(c hcp.Call) {
+func (b *Bridge) onCall(c hfcp.Call) {
 	b.mu.Lock()
 	p := b.calls[c.ID]
 	if p == nil && c.From != nil { // the other half of a transfer
@@ -98,7 +98,7 @@ func (b *Bridge) onCall(c hcp.Call) {
 	l := b.line(id)
 	if !ok || l == nil || l.sip == nil || time.Since(c.StartedAt) > 20*time.Second {
 		b.report(func(ctx context.Context) {
-			b.hcp.Progress(ctx, c.ID, "failed", "The phone bridge wasn't ready. Try again.")
+			b.hfcp.Progress(ctx, c.ID, "failed", "The phone bridge wasn't ready. Try again.")
 		})
 		return
 	}
@@ -121,7 +121,7 @@ func (b *Bridge) onCall(c hcp.Call) {
 	b.work.Go(func() { p.dial(c) })
 }
 
-// report tells hcpd something, outside a call's own queue.
+// report tells homewren something, outside a call's own queue.
 func (b *Bridge) report(f func(context.Context)) {
 	b.work.Go(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
@@ -131,12 +131,12 @@ func (b *Bridge) report(f func(context.Context)) {
 }
 
 func (l *line) newCall(number string) *phoneCall {
-	p := &phoneCall{l: l, number: number, inbox: make(chan hcp.Call, 64), reports: make(chan func(context.Context), 64)}
+	p := &phoneCall{l: l, number: number, inbox: make(chan hfcp.Call, 64), reports: make(chan func(context.Context), 64)}
 	p.route.Store(&route{})
 	return p
 }
 
-func (p *phoneCall) tell(c hcp.Call) {
+func (p *phoneCall) tell(c hfcp.Call) {
 	select {
 	case p.inbox <- c:
 	default:
@@ -161,7 +161,7 @@ func (l *line) take(in bool) bool {
 
 func (l *line) give() { l.mu.Lock(); l.calls--; l.mu.Unlock() }
 
-// report queues something to tell hcpd, in order.
+// report queues something to tell homewren, in order.
 func (p *phoneCall) report(f func(context.Context)) { p.reports <- f }
 
 // reporter runs the queue, so a slow server never holds up the audio.
@@ -175,17 +175,17 @@ func (p *phoneCall) reporter() {
 
 func (p *phoneCall) progress(id, state, reason string) {
 	p.report(func(ctx context.Context) {
-		if err := p.l.b.hcp.Progress(ctx, id, state, reason); err != nil {
+		if err := p.l.b.hfcp.Progress(ctx, id, state, reason); err != nil {
 			p.l.b.log.Printf("call %s: reporting %s: %v", id, state, err)
 		}
 	})
 }
 
 // dial runs a call someone here placed.
-func (p *phoneCall) dial(c hcp.Call) {
+func (p *phoneCall) dial(c hfcp.Call) {
 	b, l := p.l.b, p.l
 	refuse := func(state, why string) {
-		b.report(func(ctx context.Context) { b.hcp.Progress(ctx, c.ID, state, why) })
+		b.report(func(ctx context.Context) { b.hfcp.Progress(ctx, c.ID, state, why) })
 		b.forget(p)
 	}
 	n, err := numbers.Parse(p.number)
@@ -261,7 +261,7 @@ func (l *line) incoming(leg *sipline.Leg) {
 	b.ringing.Add(1) // missed calls wait to be logged
 	over := sync.OnceFunc(func() { b.ringing.Add(-1) })
 	defer over()
-	var c hcp.Call
+	var c hfcp.Call
 	var conv string
 	err := b.met(ctx)
 	if err == nil {
@@ -271,14 +271,14 @@ func (l *line) incoming(leg *sipline.Leg) {
 		if number != hiddenNumber && l.texts != nil {
 			b.st.Put("contact/"+number, l.ID)
 		}
-		if c, err = b.hcp.StartCall(ctx, conv, l.ID); b.portalGone(number, err) {
+		if c, err = b.hfcp.StartCall(ctx, conv, l.ID); b.portalGone(number, err) {
 			if conv, err = b.portal(ctx, number, ""); err == nil {
-				c, err = b.hcp.StartCall(ctx, conv, l.ID)
+				c, err = b.hfcp.StartCall(ctx, conv, l.ID)
 			}
 		}
 	}
 	over()
-	if hcp.IsCode(err, "conflict.call") { // the owner is talking to this very number: busy
+	if hfcp.IsCode(err, "conflict.call") { // the owner is talking to this very number: busy
 		err = nil
 	}
 	if err != nil {
@@ -287,7 +287,7 @@ func (l *line) incoming(leg *sipline.Leg) {
 			leg.Reject(480)
 			return
 		}
-		c = hcp.Call{} // the server is away: take a message, and deliver it when it's back
+		c = hfcp.Call{} // the server is away: take a message, and deliver it when it's back
 	}
 	p.last = c
 	if c.State == "" || c.State == "ended" { // nobody to ring: the owner is on a call, or wants to be asked about strangers first
@@ -334,8 +334,8 @@ func (b *Bridge) forget(p *phoneCall) {
 	}
 }
 
-// add joins the media of an HCP call.
-func (p *phoneCall) add(c hcp.Call) {
+// add joins the media of an HFCP call.
+func (p *phoneCall) add(c hfcp.Call) {
 	s := &side{call: c}
 	s.ep = p.join(c.ID)
 	p.calls = append(p.calls, s)
@@ -489,8 +489,8 @@ func (p *phoneCall) onLeg(e sipline.Event) {
 	p.reroute()
 }
 
-// onNews takes in a change to one of our HCP calls.
-func (p *phoneCall) onNews(c hcp.Call) {
+// onNews takes in a change to one of our HFCP calls.
+func (p *phoneCall) onNews(c hfcp.Call) {
 	s := p.side(c.ID)
 	if s == nil {
 		if c.State != "ended" && c.From != nil {
@@ -521,8 +521,8 @@ func (p *phoneCall) onNews(c hcp.Call) {
 	p.reroute()
 }
 
-// nobody: c was the last HCP call, and is over.
-func (p *phoneCall) nobody(c hcp.Call) {
+// nobody: c was the last HFCP call, and is over.
+func (p *phoneCall) nobody(c hfcp.Call) {
 	p.vmAt = time.Time{}
 	switch {
 	case p.vm != nil: // the server restarted while it records: carry on
@@ -580,11 +580,11 @@ func (p *phoneCall) packet(b []byte) *rtp.Packet {
 func (p *phoneCall) tone(t *audio.Tone) *rtp.Packet { return p.packet(toneFrame(t, p.codec, p.n)) }
 
 // abandoned is how long a connected call may have nobody in it: longer
-// than a transfer that rings out and one that comes back. hcpd ends such
-// calls much sooner; this is for when hcpd is gone.
+// than a transfer that rings out and one that comes back. homewren ends such
+// calls much sooner; this is for when homewren is gone.
 const abandoned = 2 * time.Minute
 
-// ringOut is how long a call out may ring. hcpd ends it sooner (90 s), and
+// ringOut is how long a call out may ring. homewren ends it sooner (90 s), and
 // networks give up; this is for when neither does.
 const ringOut = 2 * time.Minute
 
@@ -681,7 +681,7 @@ func (p *phoneCall) over(e sipline.Event) {
 			continue
 		}
 		p.report(func(ctx context.Context) {
-			if err := b.hcp.EndCall(ctx, s.call.ID); err != nil {
+			if err := b.hfcp.EndCall(ctx, s.call.ID); err != nil {
 				b.log.Printf("call %s: ending it: %v", s.call.ID, err)
 			}
 		})
@@ -705,7 +705,7 @@ func (p *phoneCall) over(e sipline.Event) {
 	if rate > 0 && id != "" {
 		amount := math.Round(rate*math.Ceil(secs/60)*1e4) / 1e4
 		p.report(func(ctx context.Context) {
-			if err := b.hcp.Cost(ctx, id, amount, l.Cost.Currency); err != nil {
+			if err := b.hfcp.Cost(ctx, id, amount, l.Cost.Currency); err != nil {
 				b.log.Printf("call %s: its cost: %v", id, err)
 			}
 		})

@@ -8,9 +8,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/faketext"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/faketext"
 )
 
 func has(parts ...string) func(message) bool {
@@ -74,7 +74,7 @@ func TestOneRefusedText(t *testing.T) {
 
 // A picture over the server's limit: the words come, with a note.
 func TestPictureServerRefuses(t *testing.T) {
-	t.Setenv("HCP_UPLOAD_MAX", "1000")
+	t.Setenv("HOMEWREN_UPLOAD_MAX", "1000")
 	r := newRig(t, "twilio", textsOnly)
 	r.txt.Receive(faketext.Message{From: friend, To: line, Text: "Look!", Media: []faketext.Media{{Mime: "image/png", Data: append(append([]byte{}, png...), make([]byte, 5000)...)}}})
 	r.txt.Receive(faketext.Message{From: friend, To: line, Text: "Dinner?"})

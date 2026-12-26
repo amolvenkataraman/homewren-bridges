@@ -14,7 +14,7 @@ import (
 	"time"
 	_ "time/tzdata" // its times are New York's, also where the system has no time zones
 
-	"hcp-bridges/phone/numbers"
+	"homewren-bridges/phone/numbers"
 )
 
 // VoIPms texts through voip.ms's REST API, which has a real inbox (getSMS

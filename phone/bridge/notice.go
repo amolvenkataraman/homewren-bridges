@@ -5,10 +5,10 @@ package bridge
 import (
 	"time"
 
-	"hcp-bridges/phone/audio"
+	"homewren-bridges/phone/audio"
 )
 
-// Someone in an HCP call can have the server record it (spec §6.9, §10.11).
+// Someone in an HFCP call can have the server record it (spec §6.9, §10.11).
 // The person on the phone has no screen to see that on, so the bridge plays
 // them a tone. The server records nothing until the bridge has said that the
 // tone was played.

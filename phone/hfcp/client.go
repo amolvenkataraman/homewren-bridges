@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Package hcp is a small client for the HCP client API as a bridge uses it
-// (spec §7, §8, §10): a bearer token, HCP-Act-As, the event feed, uploads
+// Package hfcp is a small client for the HFCP client API as a bridge uses it
+// (spec §7, §8, §10): a bearer token, HFCP-Act-As, the event feed, uploads
 // and the /bridge endpoints. It retries rate_limited answers after
 // retry_after, and server errors and unanswered requests with backoff.
-package hcp
+package hfcp
 
 import (
 	"bytes"
@@ -21,18 +21,14 @@ import (
 	"time"
 )
 
-// Client talks to one HCP server as one bridge.
+// Client talks to one HFCP server as one bridge.
 type Client struct {
 	Base  string // the API base from discovery, such as https://chat.home.example/v1
-	Token string // hcp_bridge_…
+	Token string // hfcp_bridge_…
 	HTTP  *http.Client
-
-	// OnLost, if set, is called when a request got no answer: hcpd may have
-	// restarted, even when a retry then works. It must not block.
-	OnLost func()
 }
 
-// Error is an HCP protocol error (spec §9).
+// Error is an HFCP protocol error (spec §9).
 type Error struct {
 	Status     int
 	Code       string
@@ -40,15 +36,15 @@ type Error struct {
 	RetryAfter int
 }
 
-func (e *Error) Error() string { return fmt.Sprintf("hcp %d %s: %s", e.Status, e.Code, e.Message) }
+func (e *Error) Error() string { return fmt.Sprintf("hfcp %d %s: %s", e.Status, e.Code, e.Message) }
 
-// IsCode reports whether err is an HCP error with this code.
+// IsCode reports whether err is an HFCP error with this code.
 func IsCode(err error, code string) bool {
 	var e *Error
 	return errors.As(err, &e) && e.Code == code
 }
 
-// Timeouts for talking to hcpd. Connecting and the TLS handshake are
+// Timeouts for talking to homewren. Connecting and the TLS handshake are
 // bounded by the transport (NewHTTPClient); each request by its context:
 // an ordinary call gets RequestTimeout, an upload or a download
 // TransferTimeout, and the event long-poll only its own timeout plus
@@ -59,7 +55,7 @@ var (
 	PollMargin      = 20 * time.Second
 )
 
-// NewHTTPClient is an HTTP client for hcpd with bounded connects and TLS
+// NewHTTPClient is an HTTP client for homewren with bounded connects and TLS
 // handshakes. It has no overall or response-header timeout, which would cut
 // the event long-poll short: Client bounds each request instead.
 func NewHTTPClient() *http.Client {
@@ -77,7 +73,7 @@ func NewHTTPClient() *http.Client {
 
 var defaultHTTP = NewHTTPClient()
 
-// A request that hcpd didn't answer (a refused or reset connection, a
+// A request that homewren didn't answer (a refused or reset connection, a
 // timeout) or answered with a server error is tried again Retries times:
 // first after RetryWait, doubling up to RetryCap, about 25 s in all. After
 // that the error goes to the caller, which knows whether to wait longer
@@ -96,14 +92,21 @@ func retryWait(attempt int) time.Duration {
 	return d
 }
 
-// NetError is a request hcpd didn't answer: the connection was refused or
+// NetError is a request homewren didn't answer: the connection was refused or
 // reset, or it timed out.
 type NetError struct{ Err error }
 
-func (e *NetError) Error() string { return "hcp unreachable: " + e.Err.Error() }
+func (e *NetError) Error() string { return "hfcp unreachable: " + e.Err.Error() }
 func (e *NetError) Unwrap() error { return e.Err }
 
-// Transient reports an error worth trying again later: hcpd didn't answer,
+// BadAnswer is a good status with something in it that can't be read:
+// another version of homewren, or something else that answers in its place.
+type BadAnswer struct{ Err error }
+
+func (e *BadAnswer) Error() string { return "hfcp: unreadable answer: " + e.Err.Error() }
+func (e *BadAnswer) Unwrap() error { return e.Err }
+
+// Transient reports an error worth trying again later: homewren didn't answer,
 // or answered with a server error or rate_limited.
 func Transient(err error) bool {
 	if err == nil || errors.Is(err, context.Canceled) {
@@ -117,7 +120,7 @@ func Transient(err error) bool {
 	return errors.As(err, &ne)
 }
 
-// Ping asks hcpd once whether it answers (GET /bridge), without retrying.
+// Ping asks homewren once whether it answers (GET /bridge), without retrying.
 func (c *Client) Ping(ctx context.Context) error {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
@@ -177,7 +180,7 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 			req.Header.Set("Content-Type", ctype)
 		}
 		if actAs != "" {
-			req.Header.Set("HCP-Act-As", actAs)
+			req.Header.Set("HFCP-Act-As", actAs)
 		}
 		res, err := c.http().Do(req)
 		var b []byte
@@ -189,9 +192,6 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 		if err != nil {
 			if ctx.Err() != nil {
 				return ctx.Err()
-			}
-			if c.OnLost != nil {
-				c.OnLost()
 			}
 			// No answer (refused, reset, timed out): try again, as for a
 			// server error below. Writes are idempotent, so a request that
@@ -240,8 +240,13 @@ func (c *Client) do(ctx context.Context, method, path, actAs, ctype string, body
 			}
 			return e
 		}
+		if out == nil && len(b) > 0 && !json.Valid(b) { // not homewren: a proxy's page
+			return &BadAnswer{errors.New("not JSON")}
+		}
 		if out != nil && len(b) > 0 {
-			return json.Unmarshal(b, out)
+			if err := json.Unmarshal(b, out); err != nil {
+				return &BadAnswer{err}
+			}
 		}
 		return nil
 	}
@@ -266,7 +271,7 @@ func (c *Client) Download(ctx context.Context, raw string, max int64) ([]byte, s
 	}
 	base, _ := url.Parse(c.Base)
 	if u.Scheme != base.Scheme || u.Host != base.Host {
-		return nil, "", fmt.Errorf("refusing to fetch %s: not the HCP server", u.Host)
+		return nil, "", fmt.Errorf("refusing to fetch %s: not the HFCP server", u.Host)
 	}
 	ctx, cancel := context.WithTimeout(ctx, TransferTimeout)
 	defer cancel()
@@ -329,6 +334,7 @@ type Origin struct {
 	RemoteID   string `json:"remote_id,omitempty"`
 	RemoteFrom string `json:"remote_from,omitempty"`
 	Imported   bool   `json:"imported,omitempty"`
+	Line       string `json:"line,omitempty"` // the line it came in on
 }
 
 type Message struct {
@@ -437,6 +443,7 @@ type Open struct {
 	Addr      string    `json:"addr"`
 	By        string    `json:"by"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Shared    bool      `json:"shared,omitempty"` // for someone allowed on a line: answer with the address (§10.11)
 }
 
 // Request is a bridge.request event (spec §10.4): the owner answered a
@@ -455,10 +462,14 @@ type OpenError struct {
 
 func (e *OpenError) Error() string { return e.Code + ": " + e.Message }
 
-// AnswerOpen answers a bridge.open with a portal, or an error
-// (POST /bridge/opens/{id}). An expired request (not_found) is no error.
-func (c *Client) AnswerOpen(ctx context.Context, id, conv string, oe *OpenError) error {
+// AnswerOpen answers a bridge.open with a portal, an address (when it was
+// shared), or an error (POST /bridge/opens/{id}). An expired request
+// (not_found) is no error.
+func (c *Client) AnswerOpen(ctx context.Context, id, conv, addr string, oe *OpenError) error {
 	body := map[string]any{"conv": conv}
+	if addr != "" {
+		body = map[string]any{"addr": addr}
+	}
 	if oe != nil {
 		body = map[string]any{"error": oe}
 	}
@@ -478,6 +489,95 @@ type SendInput struct {
 	Files   []FileRef  `json:"files,omitempty"`
 	Origin  *Origin    `json:"origin,omitempty"`
 	Sent    *time.Time `json:"sent,omitempty"`
+
+	Voicemail *Voicemail `json:"voicemail,omitempty"`
+}
+
+// Voicemail marks an audio message as left when a call went unanswered.
+type Voicemail struct {
+	Call    string `json:"call"`
+	Seconds int    `json:"seconds"`
+}
+
+// Call is a call this bridge carries (spec §6.9, §10.11).
+type Call struct {
+	ID           string     `json:"id"`
+	Conv         string     `json:"conv"`
+	By           string     `json:"by"`
+	State        string     `json:"state"` // ringing, active or ended
+	StartedAt    time.Time  `json:"started_at"`
+	AnsweredAt   *time.Time `json:"answered_at"`
+	Participants []string   `json:"participants"`
+	EndReason    string     `json:"end_reason"`
+	Line         struct {
+		ID    string `json:"id"`
+		Label string `json:"label"`
+	} `json:"line"`
+	Remote struct {
+		Addr  string `json:"addr"`
+		State string `json:"state"`
+	} `json:"remote"`
+	Transfer *struct {
+		Call  string `json:"call"`
+		Mode  string `json:"mode"`
+		State string `json:"state"`
+	} `json:"transfer"`
+	From *struct {
+		By       string `json:"by"`
+		Call     string `json:"call"`
+		Mode     string `json:"mode"`
+		State    string `json:"state"`
+		Returned bool   `json:"returned"`
+	} `json:"transferred_from"`
+}
+
+// LiveCall is a call in progress as GET /bridge/calls lists it: unlike in
+// Call, its line is only an id.
+type LiveCall struct {
+	ID        string    `json:"id"`
+	State     string    `json:"state"`
+	Line      string    `json:"line"`
+	StartedAt time.Time `json:"started_at"`
+}
+
+// LiveCalls lists the calls homewren thinks this bridge carries.
+func (c *Client) LiveCalls(ctx context.Context) ([]LiveCall, error) {
+	var out []LiveCall
+	err := c.Do(ctx, "GET", "/bridge/calls", "", nil, &out)
+	return out, err
+}
+
+// StartCall rings the owner in a portal for an incoming call.
+func (c *Client) StartCall(ctx context.Context, conv, line string) (Call, error) {
+	var r struct {
+		Call Call `json:"call"`
+	}
+	err := c.Do(ctx, "POST", "/bridge/conversations/"+url.PathEscape(conv)+"/call", "", map[string]string{"line": line}, &r)
+	return r.Call, err
+}
+
+// MissedCall logs a call that can't be taken, without ringing anyone.
+func (c *Client) MissedCall(ctx context.Context, conv, line string) error {
+	return c.Do(ctx, "POST", "/bridge/conversations/"+url.PathEscape(conv)+"/call", "", map[string]any{"line": line, "missed": true}, nil)
+}
+
+// Progress reports how a call goes at the far side.
+func (c *Client) Progress(ctx context.Context, call, state, reason string) error {
+	in := map[string]string{"state": state}
+	if reason != "" {
+		in["reason"] = reason
+	}
+	return c.Do(ctx, "POST", "/bridge/calls/"+url.PathEscape(call)+"/progress", "", in, nil)
+}
+
+// EndCall ends a call.
+func (c *Client) EndCall(ctx context.Context, call string) error {
+	return c.Do(ctx, "POST", "/bridge/calls/"+url.PathEscape(call)+"/end", "", map[string]string{}, nil)
+}
+
+// Cost reports what a call cost, about.
+func (c *Client) Cost(ctx context.Context, call string, amount float64, currency string) error {
+	return c.Do(ctx, "PUT", "/bridge/calls/"+url.PathEscape(call)+"/cost", "", map[string]any{"amount": amount, "currency": currency}, nil)
 }
 
 func sleep(ctx context.Context, d time.Duration) error {

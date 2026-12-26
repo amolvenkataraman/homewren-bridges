@@ -11,19 +11,19 @@ import (
 	"strings"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
+	"homewren-bridges/discord/state"
 )
 
 // discordLoop handles Gateway dispatches one at a time, in order. A
-// dispatch that fails because hcpd (or Discord) is down is tried again
+// dispatch that fails because homewren (or Discord) is down is tried again
 // until it goes through (persist), so nothing is dropped during an outage:
 // later dispatches wait in the Gateway's queue (1024 of them); once that is
 // full the Gateway stops reading, and Discord replays what was missed when
 // the session resumes. In case it didn't (or events were lost some other
 // way), a catch-up runs after every outage: when a dispatch had to wait,
-// and when hcpLoop sees hcpd come back (requestCatchUp). A new session
+// and when hfcpLoop sees homewren come back (requestCatchUp). A new session
 // catches up too (READY).
 func (b *Bridge) discordLoop(ctx context.Context) error {
 	for {
@@ -31,7 +31,7 @@ func (b *Bridge) discordLoop(ctx context.Context) error {
 		case <-ctx.Done():
 			return ctx.Err()
 		case <-b.catchUpReq:
-			b.catchUp(ctx, "hcpd is back")
+			b.catchUp(ctx, "homewren is back")
 		case d := <-b.gw.Events:
 			before := b.waits.Load()
 			err := b.persist(ctx, "discord "+d.Type, func() error { return b.onDiscord(ctx, d) })
@@ -154,7 +154,7 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 		// invitation, and the owner's contact rules decide (§10.4).
 		var err error
 		p, err = b.dmPortal(ctx, discordapi.Channel{ID: m.ChannelID, Type: discordapi.ChannelDM}, m.Author, true, "")
-		if hcp.IsCode(err, "reach.denied") {
+		if hfcp.IsCode(err, "reach.denied") {
 			b.log.Printf("DM from %s refused by the owner's contact rules", m.Author.ID)
 			return nil
 		}
@@ -176,9 +176,9 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 		return err
 	}
 	text := b.plain(m.Content, m.Mentions)
-	in := hcp.SendInput{
+	in := hfcp.SendInput{
 		Txn:    "discord:" + m.ID,
-		Origin: &hcp.Origin{Net: Net, RemoteID: m.ID, RemoteFrom: m.Author.ID},
+		Origin: &hfcp.Origin{Net: Net, RemoteID: m.ID, RemoteFrom: m.Author.ID},
 	}
 	if !m.Timestamp.IsZero() {
 		t := m.Timestamp
@@ -186,7 +186,7 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 	}
 	if ref := m.MessageReference; ref != nil && ref.MessageID != "" {
 		if l := b.st.Message(ref.MessageID); l != nil && l.Conv == p.Conv {
-			in.ReplyTo = &l.HCP
+			in.ReplyTo = &l.HFCP
 		}
 	}
 	var notes []string
@@ -195,8 +195,8 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if hcp.Transient(err) {
-			return err // hcpd is down: the whole message waits (persist)
+		if hfcp.Transient(err) {
+			return err // homewren is down: the whole message waits (persist)
 		}
 		if err != nil {
 			b.log.Printf("attachment %s: %v", a.Filename, err)
@@ -213,27 +213,27 @@ func (b *Bridge) fromDiscord(ctx context.Context, m *discordapi.Message) error {
 	}
 	switch {
 	case strings.TrimSpace(text) != "":
-		in.Type, in.Body = "msg.text", &hcp.Body{Text: text}
+		in.Type, in.Body = "msg.text", &hfcp.Body{Text: text}
 	case len(in.Files) > 0:
 		in.Type = "msg.file"
 	default:
 		return nil // an embed-only message: nothing to show
 	}
-	var sent hcp.Message
-	if err := b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(p.Conv)+"/messages", u.Addr, in, &sent); err != nil {
+	var sent hfcp.Message
+	if err := b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(p.Conv)+"/messages", u.Addr, in, &sent); err != nil {
 		return err
 	}
-	return b.st.PutMessage(state.Message{Discord: m.ID, Channel: m.ChannelID, HCP: sent.ID, Conv: p.Conv, Author: u.Addr})
+	return b.st.PutMessage(state.Message{Discord: m.ID, Channel: m.ChannelID, HFCP: sent.ID, Conv: p.Conv, Author: u.Addr})
 }
 
 // importTries is how often a file is tried when the failure is transient
-// (Discord's CDN or hcpd not answering, a 5xx) before it is given up as
-// "[file not bridged]" (or, when hcpd is the trouble, the message waits).
+// (Discord's CDN or homewren not answering, a 5xx) before it is given up as
+// "[file not bridged]" (or, when homewren is the trouble, the message waits).
 const importTries = 3
 
-// importAttachment copies a Discord attachment to hcpd, trying again with
+// importAttachment copies a Discord attachment to homewren, trying again with
 // backoff after a transient failure.
-func (b *Bridge) importAttachment(ctx context.Context, a discordapi.Attachment) (hcp.FileRef, error) {
+func (b *Bridge) importAttachment(ctx context.Context, a discordapi.Attachment) (hfcp.FileRef, error) {
 	wait := b.minBackoff()
 	for try := 1; ; try++ {
 		f, err := b.importOnce(ctx, a)
@@ -248,28 +248,28 @@ func (b *Bridge) importAttachment(ctx context.Context, a discordapi.Attachment) 
 	}
 }
 
-func (b *Bridge) importOnce(ctx context.Context, a discordapi.Attachment) (hcp.FileRef, error) {
+func (b *Bridge) importOnce(ctx context.Context, a discordapi.Attachment) (hfcp.FileRef, error) {
 	if a.Size > b.cfg.MaxFileBytes {
-		return hcp.FileRef{}, fmt.Errorf("%d bytes is over the limit", a.Size)
+		return hfcp.FileRef{}, fmt.Errorf("%d bytes is over the limit", a.Size)
 	}
 	if !b.allowedCDN(a.URL) {
-		return hcp.FileRef{}, fmt.Errorf("not on Discord's CDN: %s", a.URL)
+		return hfcp.FileRef{}, fmt.Errorf("not on Discord's CDN: %s", a.URL)
 	}
 	data, ctype, err := b.dc.Download(ctx, a.URL, b.cfg.MaxFileBytes)
 	if err != nil {
-		return hcp.FileRef{}, err
+		return hfcp.FileRef{}, err
 	}
 	if a.ContentType != "" {
 		ctype = a.ContentType
 	}
-	f, err := b.hcp.Upload(ctx, data, ctype)
+	f, err := b.hfcp.Upload(ctx, data, ctype)
 	if err != nil {
-		return hcp.FileRef{}, err
+		return hfcp.FileRef{}, err
 	}
-	return hcp.FileRef{ID: f.ID, Name: a.Filename}, nil
+	return hfcp.FileRef{ID: f.ID, Name: a.Filename}, nil
 }
 
-// bridgedUser creates or refreshes the HCP user for a Discord user.
+// bridgedUser creates or refreshes the HFCP user for a Discord user.
 func (b *Bridge) bridgedUser(ctx context.Context, du discordapi.User, mem *discordapi.Member) (*state.User, error) {
 	name := du.Name()
 	if mem != nil && mem.Nick != "" {
@@ -288,7 +288,7 @@ func (b *Bridge) bridgedUser(ctx context.Context, du discordapi.User, mem *disco
 	if du.Avatar != "" && du.Avatar != avatar && len(b.cfg.DiscordCDN) > 0 {
 		src := strings.TrimRight(b.cfg.DiscordCDN[0], "/") + "/avatars/" + url.PathEscape(du.ID) + "/" + url.PathEscape(du.Avatar) + ".png?size=128"
 		if data, _, err := b.dc.Download(ctx, src, 2<<20); err == nil {
-			if f, err := b.hcp.Upload(ctx, data, "image/png"); err == nil {
+			if f, err := b.hfcp.Upload(ctx, data, "image/png"); err == nil {
 				body["avatar"] = f.ID
 				avatar = du.Avatar
 			} else {
@@ -298,8 +298,8 @@ func (b *Bridge) bridgedUser(ctx context.Context, du discordapi.User, mem *disco
 			b.log.Printf("avatar download: %v", err)
 		}
 	}
-	var u hcp.User
-	if err := b.hcp.Do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addr(du.ID)), "", body, &u); err != nil {
+	var u hfcp.User
+	if err := b.hfcp.Do(ctx, "PUT", "/bridge/users/"+url.PathEscape(addr(du.ID)), "", body, &u); err != nil {
 		return nil, err
 	}
 	su := state.User{Discord: du.ID, Addr: u.Addr, Name: display, Avatar: avatar}
@@ -325,8 +325,8 @@ func (b *Bridge) ensureMember(ctx context.Context, p *state.Portal, addr string)
 	}
 	var last error
 	for _, as := range actors {
-		var nc hcp.Conversation
-		err := b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(p.Conv)+"/members", as, map[string]string{"addr": addr}, &nc)
+		var nc hfcp.Conversation
+		err := b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(p.Conv)+"/members", as, map[string]string{"addr": addr}, &nc)
 		if err == nil {
 			b.mu.Lock()
 			b.convs[nc.ID] = &nc
@@ -361,11 +361,11 @@ func (b *Bridge) editFromDiscord(ctx context.Context, m *discordapi.MessageUpdat
 	if strings.TrimSpace(text) == "" {
 		return nil
 	}
-	cur := hcp.Message{}
-	if err := b.hcp.Do(ctx, "GET", "/messages/"+url.PathEscape(l.HCP), "", nil, &cur); err == nil && cur.Text() == text {
+	cur := hfcp.Message{}
+	if err := b.hfcp.Do(ctx, "GET", "/messages/"+url.PathEscape(l.HFCP), "", nil, &cur); err == nil && cur.Text() == text {
 		return nil // nothing changed (embeds unfurling also send MESSAGE_UPDATE)
 	}
-	return b.hcp.Do(ctx, "PATCH", "/messages/"+url.PathEscape(l.HCP), l.Author, map[string]any{"body": hcp.Body{Text: text}}, nil)
+	return b.hfcp.Do(ctx, "PATCH", "/messages/"+url.PathEscape(l.HFCP), l.Author, map[string]any{"body": hfcp.Body{Text: text}}, nil)
 }
 
 func (b *Bridge) deleteFromDiscord(ctx context.Context, id string) error {
@@ -378,10 +378,10 @@ func (b *Bridge) deleteFromDiscord(ctx context.Context, id string) error {
 		return err
 	}
 	if l.Author == "" {
-		return nil // an HCP person's message, removed on Discord: theirs stays at home
+		return nil // an HFCP person's message, removed on Discord: theirs stays at home
 	}
-	err := b.hcp.Do(ctx, "DELETE", "/messages/"+url.PathEscape(l.HCP), l.Author, nil, nil)
-	if hcp.IsCode(err, "not_found") {
+	err := b.hfcp.Do(ctx, "DELETE", "/messages/"+url.PathEscape(l.HFCP), l.Author, nil, nil)
+	if hfcp.IsCode(err, "not_found") {
 		return nil
 	}
 	return err
@@ -389,7 +389,7 @@ func (b *Bridge) deleteFromDiscord(ctx context.Context, id string) error {
 
 func (b *Bridge) reactFromDiscord(ctx context.Context, r *discordapi.Reaction, add bool) error {
 	if b.isBot(r.UserID) || r.Emoji.ID != "" {
-		return nil // our own echo, or a custom emoji HCP can't show
+		return nil // our own echo, or a custom emoji HFCP can't show
 	}
 	if b.st.Portal(r.ChannelID) == nil {
 		return nil
@@ -414,8 +414,8 @@ func (b *Bridge) reactFromDiscord(ctx context.Context, r *discordapi.Reaction, a
 			return err
 		}
 	}
-	err := b.hcp.Do(ctx, method, "/messages/"+url.PathEscape(l.HCP)+"/reactions/"+hcp.EscapeKey(r.Emoji.Name), u.Addr, nil, nil)
-	if hcp.IsCode(err, "not_found") {
+	err := b.hfcp.Do(ctx, method, "/messages/"+url.PathEscape(l.HFCP)+"/reactions/"+hfcp.EscapeKey(r.Emoji.Name), u.Addr, nil, nil)
+	if hfcp.IsCode(err, "not_found") {
 		return nil
 	}
 	return err

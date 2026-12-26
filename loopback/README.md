@@ -1,6 +1,6 @@
-# hcp-loopback: the reference bridge
+# homewren-loopback: the reference bridge
 
-A complete HCP bridge (spec §10) to **Loop**, an imaginary network that
+A complete HFCP bridge (spec §10) to **Loop**, an imaginary network that
 lives inside the bridge's own process. It needs no account, no company and
 no network, so every part of the Bridges profile can be run, tested and
 read in one sitting. If you are writing a bridge, start here.
@@ -12,10 +12,10 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
 | File | What it shows |
 | --- | --- |
 | `network.go` | Loop: accounts, group and direct chats, messages, replies, files, edits, deletes, reactions. What *people* do there is logged for the bridge to read after a cursor; what *the bridge* does is not (no echoes). A nonce makes the bridge's posts idempotent. |
-| `bridge.go` | The bridge: two loops, each reading a stream after a stored cursor. **Loop → HCP**: bridged users (`PUT /bridge/users`), portals (`POST /bridge/conversations`), backfill (`/import`), sends with `HCP-Act-As`, `txn` from the remote id and `origin`. **HCP → Loop**: relays messages, edits, deletes and reactions (other household members' labelled with their names), reports `msg.status` with the remote id, and answers `bridge.open` (open-chat). |
-| `hcp.go` | A small HCP client: bearer token, `HCP-Act-As`, uploads, downloads only from the HCP server, retries on `rate_limited`. |
+| `bridge.go` | The bridge: two loops, each reading a stream after a stored cursor. **Loop → HFCP**: bridged users (`PUT /bridge/users`), portals (`POST /bridge/conversations`), backfill (`/import`), sends with `HFCP-Act-As`, `txn` from the remote id and `origin`. **HFCP → Loop**: relays messages, edits, deletes and reactions (other household members' labelled with their names), reports `msg.status` with the remote id, and answers `bridge.open` (open-chat). |
+| `hfcp.go` | A small HFCP client: bearer token, `HFCP-Act-As`, uploads, downloads only from the HFCP server, retries on `rate_limited`. |
 | `control.go` | Loop's *remote control*: an HTTP API that plays the people on Loop. It is the protocol of the conformance suite (`../conformance`). |
-| `cmd/hcp-loopback` | The program. |
+| `cmd/homewren-loopback` | The program. |
 
 ## The ideas worth copying
 
@@ -23,8 +23,8 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
   bridge reads `GET /events` after its stored `seq`, and the remote network
   after its own cursor, saving each after handling.
 - **Every write is idempotent**, so a crash anywhere is repaired by reading
-  the same events again: sends into HCP use `txn: "loop:<remote id>"`,
-  posts into Loop carry the HCP message id as a nonce, and edits, deletes
+  the same events again: sends into HFCP use `txn: "loop:<remote id>"`,
+  posts into Loop carry the HFCP message id as a nonce, and edits, deletes
   and reactions are naturally repeatable.
 - **No mapping tables.** The server keeps every portal's and message's
   `remote_id` (`GET /bridge/conversations?remote_id=`,
@@ -70,12 +70,12 @@ POST /v1/me/bridges
 Then:
 
 ```
-HCP_URL=https://chat.home.example/v1 HCP_BRIDGE_TOKEN=hcp_bridge_… \
+HOMEWREN_URL=https://chat.home.example/v1 HOMEWREN_BRIDGE_TOKEN=hfcp_bridge_… \
 BRIDGE_STATE_DIR=./loopback-state REMOTE_CONTROL_ADDR=127.0.0.1:19090 \
-go run ./cmd/hcp-loopback
+go run ./cmd/homewren-loopback
 ```
 
-`HCP_URL` must be `https` (plain `http` only to this machine, for
+`HOMEWREN_URL` must be `https` (plain `http` only to this machine, for
 testing). `BRIDGE_STATE_DIR` holds `bridge.json` (the two cursors) and
 `loop.json` (Loop itself), mode 0600. With `REMOTE_CONTROL_ADDR` set (a
 loopback address only), you can play Loop's people with `curl`, as

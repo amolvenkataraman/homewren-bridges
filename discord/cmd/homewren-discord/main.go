@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command hcp-discord bridges Discord channels into an HCP server, as a
+// Command homewren-discord bridges Discord channels into an HFCP server, as a
 // Discord bot. See README.md.
 package main
 
@@ -12,7 +12,7 @@ import (
 	"os/signal"
 	"syscall"
 
-	"hcp-bridges/discord/bridge"
+	"homewren-bridges/discord/bridge"
 )
 
 func main() {

@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command hcp-discord-conformance runs the Discord bridge against the fake
+// Command homewren-discord-conformance runs the Discord bridge against the fake
 // Discord (package fakediscord) and puts the conformance suite's remote
 // control (../../../conformance/README.md) in front of it. It is for tests
 // only: it never talks to the real Discord.
 //
-// Environment, as the suite sets it: HCP_URL, HCP_BRIDGE_TOKEN,
+// Environment, as the suite sets it: HOMEWREN_URL, HOMEWREN_BRIDGE_TOKEN,
 // BRIDGE_STATE_DIR and REMOTE_CONTROL_ADDR (a loopback address).
 //
 // The fake Discord lives in this process's memory, so this adapter doesn't
@@ -41,14 +41,14 @@ import (
 	"syscall"
 	"time"
 
-	"hcp-bridges/discord/bridge"
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/fakediscord"
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/bridge"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/fakediscord"
+	"homewren-bridges/discord/hfcp"
 )
 
 // Replies only come in: Discord webhooks can't reply, so the bridge quotes
-// the message an HCP reply answers ("replies_in").
+// the message an HFCP reply answers ("replies_in").
 var features = []string{"messages", "edit", "delete", "reactions", "replies_in", "files", "open", "open_group", "labels"}
 
 // unknownTarget is a well-formed snowflake that names nobody.
@@ -98,7 +98,7 @@ func main() {
 	dir := os.Getenv("BRIDGE_STATE_DIR")
 	os.MkdirAll(dir, 0o700)
 	b, err := bridge.New(bridge.Config{
-		HCPURL: os.Getenv("HCP_URL"), HCPToken: os.Getenv("HCP_BRIDGE_TOKEN"), DiscordToken: fake.Token,
+		HFCPURL: os.Getenv("HOMEWREN_URL"), HFCPToken: os.Getenv("HOMEWREN_BRIDGE_TOKEN"), DiscordToken: fake.Token,
 		DiscordAPI: fake.API(), DiscordGateway: fake.GatewayURL(), DiscordCDN: []string{fake.CDN()},
 		State: filepath.Join(dir, "discord-state.json"), MinBackoff: 20 * time.Millisecond,
 	}, log.New(os.Stderr, "discord: ", log.LstdFlags))
@@ -322,7 +322,7 @@ func (a *adapter) list(chat string) []rmsg {
 	return out
 }
 
-// ownerAddr asks HCP once for the bridge's owner.
+// ownerAddr asks HFCP once for the bridge's owner.
 func (a *adapter) ownerAddr() string {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -330,7 +330,7 @@ func (a *adapter) ownerAddr() string {
 		var self struct {
 			Owner string `json:"owner"`
 		}
-		c := &hcp.Client{Base: hcp.TrimSlash(os.Getenv("HCP_URL")), Token: os.Getenv("HCP_BRIDGE_TOKEN")}
+		c := &hfcp.Client{Base: hfcp.TrimSlash(os.Getenv("HOMEWREN_URL")), Token: os.Getenv("HOMEWREN_BRIDGE_TOKEN")}
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		if err := c.Do(ctx, "GET", "/bridge", "", nil, &self); err != nil {

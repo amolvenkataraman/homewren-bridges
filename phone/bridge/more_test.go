@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
 // Twilio's Elastic trunk: calls out without registering.
@@ -58,7 +58,7 @@ func TestLeakedToken(t *testing.T) {
 	r.bob.must("POST", "/calls/"+k.ID+"/join", nil, nil)
 	r.stop()
 
-	thief := &person{s: r.s, addr: "thief", token: r.cfg.HCPToken}
+	thief := &person{s: r.s, addr: "thief", token: r.cfg.HFCPToken}
 	for _, x := range [][2]string{
 		{"GET", "/conversations/" + family.ID}, {"POST", "/calls/" + k.ID + "/join"}, {"GET", "/calls/" + k.ID}, {"POST", "/calls/" + k.ID + "/end"},
 		{"POST", "/bridge/conversations/" + family.ID + "/call"}, {"POST", "/bridge/calls/" + k.ID + "/end"},
@@ -68,7 +68,7 @@ func TestLeakedToken(t *testing.T) {
 			t.Errorf("%s %s with the token: %d %v", x[0], x[1], code, err)
 		}
 	}
-	r.alice.seen("the family call still up", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "active" })
+	r.alice.seen("the family call still up", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "active" })
 	r.alice.must("POST", "/calls/"+k.ID+"/end", nil, nil)
 
 	// With only the token nothing reaches the phone company.

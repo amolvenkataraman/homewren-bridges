@@ -9,13 +9,13 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
-func state(s string) func(hcp.Call) bool { return func(c hcp.Call) bool { return c.State == s } }
+func state(s string) func(hfcp.Call) bool { return func(c hfcp.Call) bool { return c.State == s } }
 
 func up(t *testing.T, c *fakesip.Call) {
 	t.Helper()
@@ -126,7 +126,7 @@ func TestTransferAsk(t *testing.T) {
 	up(t, c)
 	r.hear("connected", hearing{"Alice", alice, friendTone})
 
-	ask := func() (hcp.Call, *app) {
+	ask := func() (hfcp.Call, *app) {
 		r.bob.feed.mu.Lock()
 		last := ""
 		if n := len(r.bob.feed.order); n > 0 {
@@ -145,7 +145,7 @@ func TestTransferAsk(t *testing.T) {
 	}
 	k2, _ := ask()
 	r.alice.must("DELETE", "/calls/"+k1.ID+"/transfer", nil, nil)
-	r.bob.seen("it taken back", func(c hcp.Call) bool { return c.ID == k2.ID && c.State == "ended" })
+	r.bob.seen("it taken back", func(c hfcp.Call) bool { return c.ID == k2.ID && c.State == "ended" })
 	r.hear("taken back", hearing{"Alice", alice, friendTone}, hearing{"the friend", outside{c}, aliceTone})
 
 	k3, bob := ask()
@@ -174,7 +174,7 @@ func TestTransferAsk(t *testing.T) {
 	}
 	// She doesn't take it either: voicemail, on the same connection.
 	c.Say(0)
-	r.alice.seen("voicemail", func(c hcp.Call) bool { return c.ID == k6.ID && c.Remote.State == "voicemail" })
+	r.alice.seen("voicemail", func(c hfcp.Call) bool { return c.ID == k6.ID && c.Remote.State == "voicemail" })
 	time.Sleep(2700 * time.Millisecond) // greeting and beep
 	c.Say(friendTone)
 	time.Sleep(2500 * time.Millisecond)
@@ -222,12 +222,12 @@ func TestTwoCallsAtOnce(t *testing.T) {
 func TestOutgoingEnds(t *testing.T) {
 	r := newRig(t, "voipms", func(c *bridge.Config) { c.Lines[0].MaxCallsPerDay = 6 })
 	conv := r.open(r.alice, friend)
-	try := func(ph fakesip.Phone) hcp.Call {
+	try := func(ph fakesip.Phone) hfcp.Call {
 		r.sip.SetPhone(friend, ph)
 		k := r.place(r.alice, conv)
 		a := r.alice.media(k.ID, aliceTone)
 		defer a.crash()
-		return r.alice.seen("the end", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+		return r.alice.seen("the end", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 	}
 	if c := try(fakesip.Phone{Code: 486}); c.Remote.State != "busy" {
 		t.Errorf("busy: %+v", c.Remote)
@@ -263,7 +263,7 @@ func TestOutgoingEnds(t *testing.T) {
 	a.keys("12#")
 	waitFor(t, "the keys", func() bool { return r.sip.Last().KeysPressed() == "12#" })
 	r.sip.Last().Hangup()
-	r.alice.seen("the end", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+	r.alice.seen("the end", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 	a.crash()
 	n := r.sip.Count("INVITE")
 	if c := try(fakesip.Phone{}); c.Remote.State != "failed" || r.sip.Count("INVITE") != n {
@@ -285,7 +285,7 @@ func TestNumbersNotDialled(t *testing.T) {
 	}
 	for _, n := range []string{"+19005550123", "+18765550123", "+442079460123"} {
 		k := r.place(r.alice, r.open(r.alice, n))
-		c := r.alice.seen("a refusal", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+		c := r.alice.seen("a refusal", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 		if c.Remote.State != "failed" {
 			t.Errorf("%s: %+v", n, c.Remote)
 		}
@@ -313,7 +313,7 @@ const intro = 2600 * time.Millisecond // pause, greeting and beep, a little over
 
 func TestVoicemail(t *testing.T) {
 	r := newRig(t, "telnyx", nil)
-	leave := func(d time.Duration) (*fakesip.Call, hcp.Call) {
+	leave := func(d time.Duration) (*fakesip.Call, hfcp.Call) {
 		t.Helper()
 		r.alice.feed.mu.Lock()
 		old := ""
@@ -332,7 +332,7 @@ func TestVoicemail(t *testing.T) {
 		time.Sleep(d)
 		return c, k
 	}
-	check := func(what string, k hcp.Call, want time.Duration) {
+	check := func(what string, k hfcp.Call, want time.Duration) {
 		t.Helper()
 		m := r.alice.got(what, func(m message) bool { return isVoicemail(m) && m.Voicemail.Call == k.ID })
 		s := recording(t, r.alice, m)
@@ -366,7 +366,7 @@ func TestVoicemail(t *testing.T) {
 
 	c, k = leave(500 * time.Millisecond) // too short to be a message
 	c.Hangup()
-	r.alice.seen("the end", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
+	r.alice.seen("the end", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" })
 
 	c, k = leave(2 * time.Second) // Alice picks up in the middle
 	a := r.alice.join(k.ID, aliceTone)
@@ -442,7 +442,7 @@ func TestVoicemailOff(t *testing.T) {
 	c = r.call(fakesip.Phone{}) // the caller gives up
 	k = r.alice.rung(k.ID)
 	c.Hangup()
-	r.alice.seen("a missed call", func(c hcp.Call) bool { return c.ID == k.ID && c.State == "ended" && c.EndReason == "missed" })
+	r.alice.seen("a missed call", func(c hfcp.Call) bool { return c.ID == k.ID && c.State == "ended" && c.EndReason == "missed" })
 	if r.alice.count(isVoicemail) != 0 {
 		t.Error("recorded with voicemail off")
 	}

@@ -9,16 +9,16 @@ import (
 	"strings"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
-	"hcp-bridges/discord/state"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
+	"homewren-bridges/discord/state"
 )
 
 // onOpen answers a bridge.open (spec §10.5): the owner typed
 // discord/<target> in New chat. A channel ID the bot can see becomes a
 // group portal; a user ID becomes a direct portal on the bot's DM channel
 // with them.
-func (b *Bridge) onOpen(ctx context.Context, o hcp.Open) error {
+func (b *Bridge) onOpen(ctx context.Context, o hfcp.Open) error {
 	if !o.ExpiresAt.IsZero() && time.Now().After(o.ExpiresAt) {
 		return nil // the person already had their answer
 	}
@@ -26,20 +26,20 @@ func (b *Bridge) onOpen(ctx context.Context, o hcp.Open) error {
 	if oe != nil {
 		b.log.Printf("open %q: %s", o.Target, oe)
 	}
-	return b.hcp.AnswerOpen(ctx, o.ID, conv, oe)
+	return b.hfcp.AnswerOpen(ctx, o.ID, conv, oe)
 }
 
 // open resolves a target; openID is the bridge.open it answers, sent along
 // when making the portal so the owner's own request isn't held by their
 // contact rules for strangers.
-func (b *Bridge) open(ctx context.Context, openID, target string) (string, *hcp.OpenError) {
+func (b *Bridge) open(ctx context.Context, openID, target string) (string, *hfcp.OpenError) {
 	id, ok := snowflake(target)
 	if !ok {
-		return "", &hcp.OpenError{Code: "bad_request", Message: fmt.Sprintf(
+		return "", &hfcp.OpenError{Code: "bad_request", Message: fmt.Sprintf(
 			"%q isn't a Discord ID. Use a channel's or a person's ID (Developer Mode, then Copy ID).", target)}
 	}
 	if b.isBot(id) {
-		return "", &hcp.OpenError{Code: "bridge.not_allowed", Message: "That's the bridge's own bot."}
+		return "", &hfcp.OpenError{Code: "bridge.not_allowed", Message: "That's the bridge's own bot."}
 	}
 	ch, err := b.dc.Channel(ctx, id)
 	switch {
@@ -52,9 +52,9 @@ func (b *Bridge) open(ctx context.Context, openID, target string) (string, *hcp.
 	case err == nil && ch.Type == discordapi.ChannelDM && len(ch.Recipients) == 1:
 		return b.openDM(ctx, openID, ch.Recipients[0].ID)
 	case err == nil:
-		return "", &hcp.OpenError{Code: "bridge.not_allowed", Message: "Only a server's text channels and people can be bridged, not this kind of channel."}
+		return "", &hfcp.OpenError{Code: "bridge.not_allowed", Message: "Only a server's text channels and people can be bridged, not this kind of channel."}
 	case discordapi.IsCode(err, discordapi.CodeMissingAccess):
-		return "", &hcp.OpenError{Code: "bridge.not_allowed", Message: "The bot can't see that channel. Give it View Channels there."}
+		return "", &hfcp.OpenError{Code: "bridge.not_allowed", Message: "The bot can't see that channel. Give it View Channels there."}
 	case discordapi.IsNotFound(err):
 		return b.openDM(ctx, openID, id) // not a channel the bot knows: a person?
 	default:
@@ -63,10 +63,10 @@ func (b *Bridge) open(ctx context.Context, openID, target string) (string, *hcp.
 }
 
 // openDM opens the bot's DM channel with a Discord user and its direct portal.
-func (b *Bridge) openDM(ctx context.Context, openID, id string) (string, *hcp.OpenError) {
+func (b *Bridge) openDM(ctx context.Context, openID, id string) (string, *hfcp.OpenError) {
 	u, err := b.dc.User(ctx, id)
 	if discordapi.IsNotFound(err) {
-		return "", &hcp.OpenError{Code: "bridge.not_found", Message: "No Discord channel or person has the ID " + id + "."}
+		return "", &hfcp.OpenError{Code: "bridge.not_found", Message: "No Discord channel or person has the ID " + id + "."}
 	}
 	if err != nil {
 		return "", openError(err)
@@ -76,12 +76,12 @@ func (b *Bridge) openDM(ctx context.Context, openID, id string) (string, *hcp.Op
 		return "", openError(err)
 	}
 	if !shared {
-		return "", &hcp.OpenError{Code: "bridge.not_allowed", Message: u.Name() +
+		return "", &hfcp.OpenError{Code: "bridge.not_allowed", Message: u.Name() +
 			" shares no Discord server with the bot, so the bot can't message them. Add the bot to a server you're both in."}
 	}
 	ch, err := b.dc.CreateDM(ctx, id)
 	if discordapi.IsCode(err, discordapi.CodeCannotDM) {
-		return "", &hcp.OpenError{Code: "bridge.not_allowed", Message: u.Name() + " doesn't accept direct messages from the bot."}
+		return "", &hfcp.OpenError{Code: "bridge.not_allowed", Message: u.Name() + " doesn't accept direct messages from the bot."}
 	}
 	if err != nil {
 		return "", openError(err)
@@ -134,8 +134,8 @@ func (b *Bridge) dmPortal(ctx context.Context, ch discordapi.Channel, u discorda
 	if open != "" {
 		body["open"] = open
 	}
-	var conv hcp.Conversation
-	if err := b.hcp.Do(ctx, "POST", "/bridge/conversations", "", body, &conv); err != nil {
+	var conv hfcp.Conversation
+	if err := b.hfcp.Do(ctx, "POST", "/bridge/conversations", "", body, &conv); err != nil {
 		return nil, err
 	}
 	p := state.Portal{Channel: ch.ID, Name: u.Name(), Conv: conv.ID, DM: true, User: u.ID, Declined: conv.Request == "declined"}
@@ -171,9 +171,9 @@ func snowflake(s string) (string, bool) {
 }
 
 // openError turns a failure into an answer for the person (§10.5).
-func openError(err error) *hcp.OpenError {
+func openError(err error) *hfcp.OpenError {
 	var de *discordapi.Error
-	var he *hcp.Error
+	var he *hfcp.Error
 	switch {
 	case errors.As(err, &he):
 		if he.Code == "reach.denied" {
@@ -181,23 +181,23 @@ func openError(err error) *hcp.OpenError {
 			if msg == "" {
 				msg = "Your contact rules don't allow this chat."
 			}
-			return &hcp.OpenError{Code: "reach.denied", Message: msg}
+			return &hfcp.OpenError{Code: "reach.denied", Message: msg}
 		}
-		return &hcp.OpenError{Code: "bridge.not_allowed", Message: "The server refused the chat: " + he.Message}
+		return &hfcp.OpenError{Code: "bridge.not_allowed", Message: "The server refused the chat: " + he.Message}
 	case errors.Is(err, errNotText):
-		return &hcp.OpenError{Code: "bridge.not_allowed", Message: "Only a server's text channels can be bridged."}
+		return &hfcp.OpenError{Code: "bridge.not_allowed", Message: "Only a server's text channels can be bridged."}
 	case errors.As(err, &de):
 		switch {
 		case de.Status == 404:
-			return &hcp.OpenError{Code: "bridge.not_found", Message: "Discord doesn't know that ID."}
+			return &hfcp.OpenError{Code: "bridge.not_found", Message: "Discord doesn't know that ID."}
 		case de.Status == 401:
-			return &hcp.OpenError{Code: "bridge.unreachable", Message: "Discord refused the bot's token."}
+			return &hfcp.OpenError{Code: "bridge.unreachable", Message: "Discord refused the bot's token."}
 		case de.Status == 403:
-			return &hcp.OpenError{Code: "bridge.not_allowed", Message: "Discord doesn't allow the bot that: " + de.Message}
+			return &hfcp.OpenError{Code: "bridge.not_allowed", Message: "Discord doesn't allow the bot that: " + de.Message}
 		case de.Status == 429 || de.Status >= 500:
-			return &hcp.OpenError{Code: "bridge.unreachable", Message: "Discord isn't answering right now. Try again later."}
+			return &hfcp.OpenError{Code: "bridge.unreachable", Message: "Discord isn't answering right now. Try again later."}
 		}
-		return &hcp.OpenError{Code: "bridge.not_allowed", Message: "Discord: " + de.Message}
+		return &hfcp.OpenError{Code: "bridge.not_allowed", Message: "Discord: " + de.Message}
 	}
-	return &hcp.OpenError{Code: "bridge.unreachable", Message: "Can't reach Discord right now. Try again later."}
+	return &hfcp.OpenError{Code: "bridge.unreachable", Message: "Can't reach Discord right now. Try again later."}
 }

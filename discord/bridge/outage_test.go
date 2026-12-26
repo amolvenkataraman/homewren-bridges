@@ -12,24 +12,24 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/discord/bridge"
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/fakediscord"
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/bridge"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/fakediscord"
+	"homewren-bridges/discord/hfcp"
 )
 
-// shortRetries makes the hcp client give up after about 0.4 s, so a test
+// shortRetries makes the hfcp client give up after about 0.4 s, so a test
 // outage of a few seconds is well past its retry window.
 func shortRetries(t *testing.T) {
-	w, c := hcp.RetryWait, hcp.RetryCap
-	hcp.RetryWait, hcp.RetryCap = 10*time.Millisecond, 100*time.Millisecond
-	t.Cleanup(func() { hcp.RetryWait, hcp.RetryCap = w, c })
+	w, c := hfcp.RetryWait, hfcp.RetryCap
+	hfcp.RetryWait, hfcp.RetryCap = 10*time.Millisecond, 100*time.Millisecond
+	t.Cleanup(func() { hfcp.RetryWait, hfcp.RetryCap = w, c })
 }
 
-// hcpd goes away for longer than the client's retry window. What happens on
+// homewren goes away for longer than the client's retry window. What happens on
 // Discord meanwhile (messages, an edit, a DM from someone new) waits and
 // arrives once, in order, when it comes back; nothing is dropped.
-func TestHCPDOutage(t *testing.T) {
+func TestHomewrenOutage(t *testing.T) {
 	shortRetries(t)
 	r := newRig(t)
 	general := r.fake.AddChannel("general")
@@ -79,7 +79,7 @@ func TestHCPDOutage(t *testing.T) {
 		}
 		return false
 	})
-	// And HCP → Discord works again.
+	// And HFCP → Discord works again.
 	r.alice.must("POST", "/conversations/"+portal.ID+"/messages", map[string]any{"txn": "after", "type": "msg.text", "body": map[string]string{"text": "back again"}}, nil)
 	waitFor(t, "a message after the outage on Discord", func() bool {
 		for _, dm := range r.fake.Messages(general.ID) {
@@ -91,9 +91,9 @@ func TestHCPDOutage(t *testing.T) {
 	})
 }
 
-// The bridge starts before hcpd: it waits for it rather than exiting, and
-// works once it is up. A token hcpd refuses still ends it at once.
-func TestStartBeforeHCPD(t *testing.T) {
+// The bridge starts before homewren: it waits for it rather than exiting, and
+// works once it is up. A token homewren refuses still ends it at once.
+func TestStartBeforeHomewren(t *testing.T) {
 	shortRetries(t)
 	r := newRig(t)
 	general := r.fake.AddChannel("general")
@@ -109,7 +109,7 @@ func TestStartBeforeHCPD(t *testing.T) {
 	r.stop()
 
 	bad := r.cfg
-	bad.HCPToken = "hcp_bridge_not_a_real_token"
+	bad.HFCPToken = "hfcp_bridge_not_a_real_token"
 	bad.State = filepath.Join(t.TempDir(), "state.json")
 	b, err := bridge.New(bad, log.New(testLog{t}, "bridge: ", 0))
 	if err != nil {
@@ -122,7 +122,7 @@ func TestStartBeforeHCPD(t *testing.T) {
 	}
 }
 
-// HCP → Discord when Discord fails: transient failures (5xx, no answer)
+// HFCP → Discord when Discord fails: transient failures (5xx, no answer)
 // hold the message and those after it, in order, and the cursor stays put
 // across a restart; a failure for good is reported; and one message that
 // keeps failing while Discord otherwise answers is given up and marked

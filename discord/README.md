@@ -1,20 +1,20 @@
-# hcp-discord: a Discord bridge for HCP
+# homewren-discord: a Discord bridge for HFCP
 
-Bridges Discord into an HCP household server through the Bridges profile
+Bridges Discord into an HFCP household server through the Bridges profile
 (spec §10). It runs as a **Discord bot account**, never as a user account:
 self-bots break Discord's terms and get accounts banned.
 
-One bridge serves **one owner**: the HCP person it is set up for (spec
+One bridge serves **one owner**: the HFCP person it is set up for (spec
 §10.1). Every portal is theirs, and the bridge sees nothing else of the
 household. Each person who wants Discord at home runs their own bridge with
 their own bot.
 
-- Each linked Discord channel is one HCP group conversation (a *portal*).
-- Each DM with the bot is one HCP direct conversation between the owner and
+- Each linked Discord channel is one HFCP group conversation (a *portal*).
+- Each DM with the bot is one HFCP direct conversation between the owner and
   that Discord person.
 - Discord people appear at home as bridged users, `Name (Discord)`, with
   addresses like `discord/80351110224678912` (the Discord user ID).
-- In a channel, HCP messages go out through a webhook under the sender's
+- In a channel, HFCP messages go out through a webhook under the sender's
   name. In a DM the bot speaks for its owner: their messages come from the
   bot as written. Anyone else from home would be labelled `**Name**: …`
   (Discord has no webhooks in DMs), though DM portals normally hold only
@@ -42,7 +42,7 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library and
    The bridge also uses the unprivileged intents Guilds, Guild Messages,
    Guild Message Reactions, Direct Messages and Direct Message Reactions.
 
-   Optional: **Presence Intent** too, to see in HCP whether Discord people
+   Optional: **Presence Intent** too, to see in HFCP whether Discord people
    are online, idle or in do not disturb (see "Presence"). Without it the
    bridge works the same and shows nobody's presence.
 4. Switch **Public Bot** off, so only you can add it to servers.
@@ -54,7 +54,7 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library and
 6. In Discord, *Settings → Advanced → Developer Mode* lets you right-click a
    channel or a person and **Copy Channel ID** or **Copy User ID**.
 
-## 2. Register the bridge on the HCP server
+## 2. Register the bridge on the HFCP server
 
 The owner registers it for themselves (the web app's bridge settings, or
 the API):
@@ -77,8 +77,8 @@ POST /v1/admin/bridges
  "reaches": ["discord.com", "gateway.discord.gg", "cdn.discordapp.com", "media.discordapp.net"]}
 ```
 
-The answer has `{bridge, token}`. The token (`hcp_bridge_…`) is shown once:
-this is `HCP_BRIDGE_TOKEN`. `POST /v1/me/bridges/{id}/token` issues a new
+The answer has `{bridge, token}`. The token (`hfcp_bridge_…`) is shown once:
+this is `HOMEWREN_BRIDGE_TOKEN`. `POST /v1/me/bridges/{id}/token` issues a new
 one if it leaks. A person has at most one Discord bridge. Its own user is
 `*discord/<owner>` (for Alice, `*discord/alice`), and only the owner can
 talk to it. There is nothing to grant: the bridge acts for its owner
@@ -90,25 +90,25 @@ because they set it up.
 
 ```json
 {
-  "hcp_url": "https://chat.home.example/v1",
+  "hfcp_url": "https://chat.home.example/v1",
   "state": "discord-state.json",
   "links": [{"channel": "112233445566778899"}]
 }
 ```
 
-- `hcp_url`: the `api` URL from the server's `/.well-known/hcp`.
+- `hfcp_url`: the `api` URL from the server's `/.well-known/hfcp`.
 - `state`: the mapping table (channels, DMs, messages, users): a snapshot,
   plus `<state>.journal` with the changes since (one synced line each,
   folded into the snapshot once it passes 1 MiB). Both hold webhook tokens,
   so both are mode 0600. Back them up together, with the server. While the
   bridge runs it holds a lock (`flock`) on `<state>.lock`: a second bridge
-  on the same state exits at once ("in use by another hcp-discord").
+  on the same state exits at once ("in use by another homewren-discord").
   Message mappings are pruned at start and daily: those older than 30 days,
   and beyond the newest 10,000 per channel, go (see Limits).
 - `links`: channels to bridge at start (optional: the owner can open them
-  from HCP instead). Their portals belong to the owner.
+  from HFCP instead). Their portals belong to the owner.
 - Optional: `max_file_bytes` (default 10 MiB, Discord's upload limit for
-  bots), `webhook_name` (default "HCP bridge").
+  bots), `webhook_name` (default "HFCP bridge").
 - Optional: `catchup_max_age` (a duration such as `"72h"` or `"6h30m"`;
   default `"72h"`) and `catchup_max_messages` (default `1000` per
   channel): how far back the catch-up goes after missed events (see
@@ -120,11 +120,11 @@ because they set it up.
   the server renamed them; webhooks, portals and message mappings stay).
 
 ```
-go build -o hcp-discord ./cmd/hcp-discord
-HCP_BRIDGE_TOKEN=hcp_bridge_… DISCORD_BOT_TOKEN=… ./hcp-discord -config discord-bridge.json
+go build -o homewren-discord ./cmd/homewren-discord
+HOMEWREN_BRIDGE_TOKEN=hfcp_bridge_… DISCORD_BOT_TOKEN=… ./homewren-discord -config discord-bridge.json
 ```
 
-The tokens can also come from files: `HCP_BRIDGE_TOKEN_FILE` and
+The tokens can also come from files: `HOMEWREN_BRIDGE_TOKEN_FILE` and
 `DISCORD_BOT_TOKEN_FILE` name them (surrounding whitespace is trimmed).
 A named file that is missing, unreadable or empty stops the bridge with an
 error, as does setting both `NAME` and `NAME_FILE`; it never falls back.
@@ -133,54 +133,54 @@ The config file holds no tokens.
 ## Running in production
 
 Run one instance per owner, as a systemd template unit:
-`hcp-discord@alice.service` reads `/etc/hcp-discord/alice.json` and keeps
-its state in `/var/lib/hcp-discord/alice/`.
+`homewren-discord@alice.service` reads `/etc/homewren-discord/alice.json` and keeps
+its state in `/var/lib/homewren-discord/alice/`.
 
 ```
-useradd --system --home-dir /var/lib/hcp-discord --shell /usr/sbin/nologin hcp-discord
-install -o root -g root -m 0755 hcp-discord /usr/local/bin/hcp-discord
-install -d -o root -g root -m 0700 /etc/hcp-discord
+useradd --system --home-dir /var/lib/homewren-discord --shell /usr/sbin/nologin homewren-discord
+install -o root -g root -m 0755 homewren-discord /usr/local/bin/homewren-discord
+install -d -o root -g root -m 0700 /etc/homewren-discord
 # the tokens, root-only: systemd hands them to the service (LoadCredential)
-install -m 0600 /dev/stdin /etc/hcp-discord/alice.hcp-token     # paste, then Ctrl-D
-install -m 0600 /dev/stdin /etc/hcp-discord/alice.discord-token
+install -m 0600 /dev/stdin /etc/homewren-discord/alice.hfcp-token     # paste, then Ctrl-D
+install -m 0600 /dev/stdin /etc/homewren-discord/alice.discord-token
 ```
 
-`/etc/hcp-discord/alice.json` (root-owned, 0644 is fine: no secrets):
+`/etc/homewren-discord/alice.json` (root-owned, 0644 is fine: no secrets):
 
 ```json
 {
-  "hcp_url": "https://chat.home.example/v1",
-  "state": "/var/lib/hcp-discord/alice/discord-state.json"
+  "hfcp_url": "https://chat.home.example/v1",
+  "state": "/var/lib/homewren-discord/alice/discord-state.json"
 }
 ```
 
-`/etc/systemd/system/hcp-discord@.service`:
+`/etc/systemd/system/homewren-discord@.service`:
 
 ```ini
 [Unit]
-Description=HCP Discord bridge for %i
-# Start after hcpd when it runs here (adjust the name to your hcpd unit).
-# The bridge also waits for hcpd itself, so this is about order, not need.
-Wants=network-online.target hcpd.service
-After=network-online.target hcpd.service
+Description=HFCP Discord bridge for %i
+# Start after homewren when it runs here (adjust the name to your homewren unit).
+# The bridge also waits for homewren itself, so this is about order, not need.
+Wants=network-online.target homewren.service
+After=network-online.target homewren.service
 
 [Service]
 Type=simple
-User=hcp-discord
-Group=hcp-discord
-ExecStart=/usr/local/bin/hcp-discord -config /etc/hcp-discord/%i.json
+User=homewren-discord
+Group=homewren-discord
+ExecStart=/usr/local/bin/homewren-discord -config /etc/homewren-discord/%i.json
 Restart=always
 RestartSec=5
 # Tokens as credentials: readable only by this service, never in the
 # environment of anything else.
-LoadCredential=hcp-bridge-token:/etc/hcp-discord/%i.hcp-token
-LoadCredential=discord-bot-token:/etc/hcp-discord/%i.discord-token
-Environment=HCP_BRIDGE_TOKEN_FILE=%d/hcp-bridge-token
+LoadCredential=hfcp-bridge-token:/etc/homewren-discord/%i.hfcp-token
+LoadCredential=discord-bot-token:/etc/homewren-discord/%i.discord-token
+Environment=HOMEWREN_BRIDGE_TOKEN_FILE=%d/hfcp-bridge-token
 Environment=DISCORD_BOT_TOKEN_FILE=%d/discord-bot-token
-# State: /var/lib/hcp-discord/%i, owned by the service user, 0700.
-StateDirectory=hcp-discord/%i
+# State: /var/lib/homewren-discord/%i, owned by the service user, 0700.
+StateDirectory=homewren-discord/%i
 StateDirectoryMode=0700
-WorkingDirectory=/var/lib/hcp-discord/%i
+WorkingDirectory=/var/lib/homewren-discord/%i
 UMask=077
 # Hardening: it needs only outbound TCP and its state directory.
 NoNewPrivileges=yes
@@ -217,30 +217,30 @@ WantedBy=multi-user.target
 
 ```
 systemctl daemon-reload
-systemctl enable --now hcp-discord@alice
-journalctl -u hcp-discord@alice -f
+systemctl enable --now homewren-discord@alice
+journalctl -u homewren-discord@alice -f
 ```
 
 If your systemd is older than 247 (no `%d`), use a root-owned 0600
-`EnvironmentFile=/etc/hcp-discord/%i.env` holding
-`HCP_BRIDGE_TOKEN=…` and `DISCORD_BOT_TOKEN=…` instead of the
+`EnvironmentFile=/etc/homewren-discord/%i.env` holding
+`HOMEWREN_BRIDGE_TOKEN=…` and `DISCORD_BOT_TOKEN=…` instead of the
 `LoadCredential` and `Environment` lines.
 
 What the bridge does about failures, so `Restart=always` is a last resort:
 
-- **hcpd down or restarting.** At start the bridge waits for hcpd (backoff
-  up to a minute) instead of exiting. While running, requests hcpd doesn't
+- **homewren down or restarting.** At start the bridge waits for homewren (backoff
+  up to a minute) instead of exiting. While running, requests homewren doesn't
   answer (refused, reset, timed out) or answers with a 5xx are tried again
   for about 25 s, and then the event waits and is tried again, at most a
-  minute apart, for as long as hcpd is away. Discord events queue in order
+  minute apart, for as long as homewren is away. Discord events queue in order
   behind it (1024 in memory); past that Discord replays them when the
-  Gateway session resumes. When hcpd is back the bridge also runs a
+  Gateway session resumes. When homewren is back the bridge also runs a
   catch-up (below), so messages are recovered even if events were lost
   while the Discord connection stayed up.
-- **Discord down or failing.** HCP messages wait the same way: the event
+- **Discord down or failing.** HFCP messages wait the same way: the event
   cursor doesn't move past a message that failed for a passing reason, so
   a restart replays it. A message Discord refuses for good is marked
-  `failed` at home with the reason. If hcpd and Discord both answer and
+  `failed` at home with the reason. If homewren and Discord both answer and
   one message still fails five times, it is given up and marked `failed`,
   so it can't block the rest.
 - **Crashes.** Each post is recorded as pending before it is made. After a
@@ -250,7 +250,7 @@ What the bridge does about failures, so `Restart=always` is a last resort:
 - **Files.** A file that fails to copy for a passing reason is tried three
   times before it becomes `[file not bridged: name]`.
 - **Timeouts.** Connecting and TLS take at most 10 s; a Discord request at
-  most 2 minutes (headers within 30 s); an hcpd request a minute (uploads
+  most 2 minutes (headers within 30 s); a homewren request a minute (uploads
   and downloads 5); the event long-poll its own 30 s plus 20 s.
 
 ### Recommended bot setup
@@ -264,7 +264,7 @@ What the bridge does about failures, so `Restart=always` is a last resort:
   Reactions*, *Attach Files*, *Manage Webhooks* (per-person names), and
   *Manage Messages* only if deletions at home should remove Discord
   people's messages. Never *Administrator*.
-- Rotate the bot token (**Reset Token**) and the HCP token
+- Rotate the bot token (**Reset Token**) and the HFCP token
   (`POST /v1/me/bridges/{id}/token`) if either may have leaked, and back up
   the state directory with the server.
 
@@ -330,7 +330,7 @@ while the owner's go out plain.
 
 ## What crosses, and how
 
-| | Discord → HCP | HCP → Discord |
+| | Discord → HFCP | HFCP → Discord |
 |---|---|---|
 | Messages | as the bridged user, `txn` `discord:<id>`, `origin.net` `discord`, Discord's timestamp as `sent` | channel: webhook post under the sender's display name (bot post `**Name**: …` without Manage Webhooks); DM: bot post, the owner's plain, anyone else's `**Name**: …` |
 | Edits | `PATCH` as the author | webhook/bot edit |
@@ -342,28 +342,28 @@ while the owner's go out plain.
 | Delivery | | `msg.status` `sent`, or `failed` with the reason ("too large for Discord", closed DMs) |
 
 Discord's rate limits are respected per route (the `X-RateLimit-*` headers,
-429 `retry_after`, global limits); HCP's `rate_limited` is waited out after
+429 `retry_after`, global limits); HFCP's `rate_limited` is waited out after
 `retry_after`. The Gateway heartbeats, notices a dead connection (no ACK),
 and resumes the session so nothing said during a blip is lost. Outages of
-hcpd or Discord, crashes and failed files are covered under "Running in
+homewren or Discord, crashes and failed files are covered under "Running in
 production".
 
 ### Presence
 
 With the Presence Intent on, the bridge reports Discord people's state to
-hcpd (`PUT /v1/bridge/users/{addr}/presence`): online (and "on their
+homewren (`PUT /v1/bridge/users/{addr}/presence`): online (and "on their
 phone" when that's the only place), idle, do not disturb, offline. Only for
-people the bridge already knows and who are in a server the bot is in; hcpd
+people the bridge already knows and who are in a server the bot is in; homewren
 shows it to the household members who share a portal with them. Discord
-shows invisible people as offline, so HCP does too. Activities and custom
+shows invisible people as offline, so HFCP does too. Activities and custom
 statuses are never read. The bridge repeats states every four minutes while
-its Discord session is up (hcpd forgets them after ten), and again when
-hcpd comes back.
+its Discord session is up (homewren forgets them after ten), and again when
+homewren comes back.
 
 If the intent is off, Discord closes the first connection (4014); the
 bridge logs that and connects again without it, five seconds later.
 
-Nothing goes the other way: Discord's lock is red, so hcpd never lets this
+Nothing goes the other way: Discord's lock is red, so homewren never lets this
 bridge know its owner's status (spec §6.12), and the bot itself shows
 Discord's default.
 
@@ -375,7 +375,7 @@ relayed. It does this:
 
 - at every start, and whenever the Gateway starts a new session (Discord
   refused to resume one): a new session replays nothing;
-- when hcpd comes back after an outage, or anything had to wait one out:
+- when homewren comes back after an outage, or anything had to wait one out:
   if the Gateway's 1024-event queue overflowed and Discord didn't replay
   what it dropped, the messages are fetched instead.
 
@@ -406,42 +406,42 @@ WebSocket plus REST over httptest, with DM channels, guild members,
 enforced nonces, time-based snowflakes, error 50007 for people who share
 no server with the bot or closed their DMs, and 429s, 5xx and resets on
 demand). `TestOpenChatStub` runs the bridge against `fakediscord` and a
-small stub of the HCP API, for open-chat answers and DM portals. With
+small stub of the HFCP API, for open-chat answers and DM portals. With
 `DATABASE_URL` set (for example
-`postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable`), the other `bridge`
-tests build hcpd from `../../hcp` (or `$HCPD_SRC`), make their own database
-with `psql`, run hcpd, and check messages, edits, deletes, replies,
+`postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable`), the other `bridge`
+tests build homewren from `../../hfcp` (or `$HOMEWREN_SRC`), make their own database
+with `psql`, run homewren, and check messages, edits, deletes, replies,
 reactions and files both ways, labelled relay, the red lock, resume, rate
 limits, chat-command linking, open-chat (channels, DMs, errors), DMs from
 strangers under the contact rules, and restarts. `outage_test.go` kills
-and restarts hcpd (an outage several times the client's retry window, and
-a bridge started before hcpd), fails Discord's REST API and CDN, and
+and restarts homewren (an outage several times the client's retry window, and
+a bridge started before homewren), fails Discord's REST API and CDN, and
 crashes the bridge between a post and its mapping. `catchup_test.go`
-checks each catch-up trigger (a start, a refused resume, hcpd coming back
+checks each catch-up trigger (a start, a refused resume, homewren coming back
 after events were lost) and the age and count limits, with messages dated
 in the past (`fakediscord.SayAt`), and the notice. `presence_test.go` checks presence
-with the intent on and off, and after hcpd restarts. The database is dropped
-afterwards. If another hcpd on the machine holds the calls port, set
-`HCP_CALLS=off` for the tests' hcpd.
+with the intent on and off, and after homewren restarts. The database is dropped
+afterwards. If another homewren on the machine holds the calls port, set
+`HOMEWREN_CALLS=off` for the tests' homewren.
 
 The bridge conformance suite (`../conformance`) also runs this bridge,
-through `cmd/hcp-discord-conformance`: the bridge plus `fakediscord`, with
+through `cmd/homewren-discord-conformance`: the bridge plus `fakediscord`, with
 the suite's remote control in front. It declares `open`, `open_group` and
 `labels`; a suite user's direct chat `@<id>` is the bot's DM channel with
 them, and the bot's plain posts there are reported with the owner as
 `name`. Its one hook into the bridge is `Bridge.Link`
 (`bridge/conformance_hook.go`), to link chats the suite creates with
-`portal` left on; the others are opened from HCP like any.
+`portal` left on; the others are opened from HFCP like any.
 
 `cmd/fakediscord` runs fake Discords as a separate process with a small
-control API, for the load tests in `hcp/tools/loadtest` (see its README).
+control API, for the load tests in `hfcp/tools/loadtest` (see its README).
 
 ## Limits
 
 - One owner per bridge: two household members in the same Discord channel
   each need their own bridge (and bot), or one adds the other to their
   portal (labelled relay).
-- Group size: an HCP group holds 50 people by default (`HCP_GROUP_LIMIT`),
+- Group size: an HFCP group holds 50 people by default (`HOMEWREN_GROUP_LIMIT`),
   so a busy channel can run out of room for bridged users; their messages
   then fail and are logged.
 - Threads, forum channels, group DMs, stickers (shown as text), embeds,
@@ -470,6 +470,6 @@ control API, for the load tests in `hcp/tools/loadtest` (see its README).
   (`state.MaxAge`, `state.MaxPerChannel`; about 250 bytes each). An edit,
   delete or reaction on an older message isn't carried, and a reply to one
   arrives without its reference.
-- One message that keeps failing for a passing reason while hcpd and
+- One message that keeps failing for a passing reason while homewren and
   Discord both answer is given up after five tries and marked `failed`.
-- HCP text longer than 2000 characters is cut for Discord.
+- HFCP text longer than 2000 characters is cut for Discord.

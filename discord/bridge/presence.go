@@ -10,22 +10,22 @@ import (
 	"sync"
 	"time"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
 )
 
-// Discord people's presence in HCP (spec §6.12, §10.3): online, idle and
+// Discord people's presence in HFCP (spec §6.12, §10.3): online, idle and
 // dnd as they are, with "on their phone" when that is the only place they
 // are online; offline and invisible look the same on Discord, and here.
 // Activities and custom statuses are ignored.
 //
 // It comes only if the bot's Presence Intent is on in the developer portal,
-// only for people in a server the bot is in, and goes to hcpd only for
-// people the bridge already knows; hcpd shows it to those who share a
+// only for people in a server the bot is in, and goes to homewren only for
+// people the bridge already knows; homewren shows it to those who share a
 // portal with them. Nothing goes the other way: Discord's lock is red, so
-// hcpd never tells this bridge the owner's status and it never asks.
+// homewren never tells this bridge the owner's status and it never asks.
 //
-// hcpd forgets a report after ten minutes, so the bridge repeats those that
+// homewren forgets a report after ten minutes, so the bridge repeats those that
 // aren't offline while its Discord session is up.
 
 const (
@@ -43,8 +43,8 @@ var offline = presenceState{State: "offline"}
 type presences struct {
 	mu    sync.Mutex
 	now   map[string]presenceState // Discord user id → state, unless offline
-	told  map[string]presenceState // what hcpd was last told, unless offline
-	dirty map[string]bool          // to tell hcpd
+	told  map[string]presenceState // what homewren was last told, unless offline
+	dirty map[string]bool          // to tell homewren
 	wake  chan struct{}
 }
 
@@ -98,7 +98,7 @@ func (b *Bridge) presenceNewSession() {
 	b.presenceAgain()
 }
 
-// presenceAgain tells hcpd everything again (it restarted, or a new session).
+// presenceAgain tells homewren everything again (it restarted, or a new session).
 func (b *Bridge) presenceAgain() {
 	b.pres.mu.Lock()
 	for id := range b.pres.now {
@@ -113,7 +113,7 @@ func (b *Bridge) presenceAgain() {
 }
 
 // presenceSeen: someone came into a portal, so more people may see what
-// Discord said of them earlier: hcpd works that out at each report.
+// Discord said of them earlier: homewren works that out at each report.
 func (b *Bridge) presenceSeen(id string) {
 	b.pres.mu.Lock()
 	_, ok := b.pres.now[id]
@@ -127,8 +127,8 @@ func (b *Bridge) presenceSeen(id string) {
 	}
 }
 
-// presenceLoop tells hcpd what changed. It has its own goroutine, so
-// neither a flood of presences nor hcpd being down holds up messages.
+// presenceLoop tells homewren what changed. It has its own goroutine, so
+// neither a flood of presences nor homewren being down holds up messages.
 func (b *Bridge) presenceLoop(ctx context.Context) error {
 	settle := min(2*b.minBackoff(), 2*time.Second) // a new session's GUILD_CREATEs arrive together
 	refresh := time.NewTicker(presenceRefresh)
@@ -139,7 +139,7 @@ func (b *Bridge) presenceLoop(ctx context.Context) error {
 			return ctx.Err()
 		case <-refresh.C:
 			if !b.gw.Live() {
-				continue // not heard from Discord: let hcpd forget
+				continue // not heard from Discord: let homewren forget
 			}
 			b.pres.mu.Lock()
 			for id := range b.pres.told {
@@ -167,7 +167,7 @@ func (b *Bridge) tellPresences(ctx context.Context) {
 		}
 		u := b.st.User(id)
 		if u == nil {
-			continue // nobody in HCP has met them
+			continue // nobody in HFCP has met them
 		}
 		b.pres.mu.Lock()
 		st, on := b.pres.now[id]
@@ -179,12 +179,12 @@ func (b *Bridge) tellPresences(ctx context.Context) {
 		if on && was && told == st {
 			continue
 		}
-		err := b.hcp.Do(ctx, http.MethodPut, "/bridge/users/"+url.PathEscape(u.Addr)+"/presence", "", st, nil)
+		err := b.hfcp.Do(ctx, http.MethodPut, "/bridge/users/"+url.PathEscape(u.Addr)+"/presence", "", st, nil)
 		if ctx.Err() != nil {
 			return
 		}
-		if hcp.Transient(err) {
-			// hcpd is down: the rest waits too. It is told again when it's back.
+		if hfcp.Transient(err) {
+			// homewren is down: the rest waits too. It is told again when it's back.
 			b.pres.mu.Lock()
 			for id := range todo {
 				b.pres.dirty[id] = true

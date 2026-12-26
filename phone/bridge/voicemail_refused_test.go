@@ -16,7 +16,7 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/audio"
+	"homewren-bridges/phone/audio"
 )
 
 // A voicemail the server refuses for good isn't tried without end, and its
@@ -29,7 +29,7 @@ func TestVoicemailServerRefuses(t *testing.T) {
 		w.Write([]byte(`{"error":{"code":"reach.denied","message":"declined"}}`))
 	}))
 	defer s.Close()
-	b, err := New(Config{HCPURL: s.URL + "/v1", HCPToken: "t", StateDir: t.TempDir(), Fast: true, Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "telnyx",
+	b, err := New(Config{HFCPURL: s.URL + "/v1", HFCPToken: "t", StateDir: t.TempDir(), Fast: true, Lines: []LineConfig{{ID: "us", Number: "+14155550100", Provider: "telnyx",
 		SIP: SIPConfig{Off: true}, Texts: TextConfig{Key: "k"}}}}, log.New(io.Discard, "", 0))
 	if err != nil {
 		t.Fatal(err)

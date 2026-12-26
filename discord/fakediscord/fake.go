@@ -32,7 +32,7 @@ import (
 
 	"github.com/coder/websocket"
 
-	"hcp-bridges/discord/discordapi"
+	"homewren-bridges/discord/discordapi"
 )
 
 // Fake is one fake Discord with one guild.
@@ -117,7 +117,7 @@ type Post struct {
 func New() *Fake {
 	f := &Fake{
 		Token:       "fake-bot-token",
-		Bot:         discordapi.User{ID: "900000000000000001", Username: "HCP", Bot: true},
+		Bot:         discordapi.User{ID: "900000000000000001", Username: "HFCP", Bot: true},
 		HeartbeatMS: 45000,
 		msgs:        map[string]*discordapi.Message{},
 		reactions:   map[string]map[string][]string{},

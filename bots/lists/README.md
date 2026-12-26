@@ -1,7 +1,7 @@
-# lists: a shopping-list bot for HCP
+# lists: a shopping-list bot for HFCP
 
 A household bot (spec §11) that keeps one shopping list per conversation.
-It talks only to your own HCP server: no other host, no cloud service, no
+It talks only to your own HFCP server: no other host, no cloud service, no
 AI. Its `reaches` is empty, so a conversation it joins keeps its lock
 (the lock sheet lists it as a `local` party).
 
@@ -31,19 +31,19 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
    {"username": "lists", "display_name": "Lists", "about": "The family shopping list"}
    ```
 
-   The answer has `{bot, token}`. The token (`hcp_bot_…`) is shown once.
+   The answer has `{bot, token}`. The token (`hfcp_bot_…`) is shown once.
    `POST /v1/bots/lists/token` issues a new one if it leaks.
 
 2. Start it on any machine in the house:
 
    ```
-   HCP_URL=https://chat.home.example/v1 \
-   HCP_BOT_TOKEN=hcp_bot_… \
-   LISTS_STATE=/var/lib/hcp-lists/lists.json \
+   HOMEWREN_URL=https://chat.home.example/v1 \
+   HOMEWREN_BOT_TOKEN=hfcp_bot_… \
+   LISTS_STATE=/var/lib/hfcp-lists/lists.json \
    go run .
    ```
 
-   - `HCP_URL` is the `api` URL from the server's `/.well-known/hcp`. It
+   - `HOMEWREN_URL` is the `api` URL from the server's `/.well-known/hfcp`. It
      must be `https` (plain `http` only to this machine, for testing).
    - `LISTS_STATE` (default `lists.json`) holds the lists and the bot's
      place in the event feed, written mode 0600. Back it up if the lists
@@ -57,7 +57,7 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
 
 About 500 lines, meant to be read as an example:
 
-- `hcp.go`: a small HTTP client: bearer token, JSON, and on
+- `hfcp.go`: a small HTTP client: bearer token, JSON, and on
   `rate_limited` it waits `retry_after` and sends the same request again.
 - `bot.go`: declares its commands with `PUT /bots/{addr}/commands`, then
   follows `GET /events` (long-poll) after its stored cursor. It answers
@@ -73,10 +73,10 @@ replayed after a crash never produce a second answer.
 ## Test
 
 ```
-DATABASE_URL=postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable go test ./...
+DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable go test ./...
 ```
 
-The end-to-end test builds `hcpd` from `../../../hcp` (or `$HCPD_SRC`),
+The end-to-end test builds `homewren` from `../../../hfcp` (or `$HOMEWREN_SRC`),
 runs it on a port in 19000–19099 against a database it creates and drops,
 and drives the bot as Alice and Bob would: commands, a mention, buttons,
 and a restart.

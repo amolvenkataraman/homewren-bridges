@@ -6,10 +6,10 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/audio"
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/audio"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
 // tones counts the recording tones in what the far side heard.
@@ -58,7 +58,7 @@ func TestRecordedCall(t *testing.T) {
 	// The bridge stops in the middle: what was recorded until then is in the chat.
 	r.stop()
 	down(t, c) // a bridge that stops hangs up
-	m := r.alice.got("the recording", func(m message) bool { return m.Type == "hcp.recording" })
+	m := r.alice.got("the recording", func(m message) bool { return m.Type == "hfcp.recording" })
 	if len(m.Files) != 1 {
 		t.Fatalf("%+v", m)
 	}
@@ -88,5 +88,5 @@ func TestRecordedCall(t *testing.T) {
 		t.Fatalf("Bob records: %d tones", n)
 	}
 	r.bob.must("DELETE", "/calls/"+b.ID+"/recording", nil, nil)
-	r.bob.seen("the recording over", func(c hcp.Call) bool { return c.ID == b.ID && c.State == "active" })
+	r.bob.seen("the recording over", func(c hfcp.Call) bool { return c.ID == b.ID && c.State == "active" })
 }

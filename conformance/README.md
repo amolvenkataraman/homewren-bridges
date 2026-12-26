@@ -1,9 +1,9 @@
 # Bridge conformance suite
 
-Checks that a bridge behaves as HCP spec §10 says, against a real `hcpd`.
-It starts `hcpd` with its own database, sets the bridge up for Alice (its
+Checks that a bridge behaves as HFCP spec §10 says, against a real `homewren`.
+It starts `homewren` with its own database, sets the bridge up for Alice (its
 one owner), starts the bridge under test as a child process, and then plays
-both sides: Alice and Bob at home over the HCP API, and the people on the
+both sides: Alice and Bob at home over the HFCP API, and the people on the
 other network through the bridge's **remote control** (below).
 
 Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
@@ -11,14 +11,14 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
 ## Run it
 
 ```
-DATABASE_URL=postgres://hcp:hcp@localhost:5432/hcp?sslmode=disable go test ./... -v
+DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable go test ./... -v
 ```
 
 With no other settings it runs two targets: `TestConformance` against the
 reference bridge (`../loopback`), and `TestConformanceDiscord` against the
-Discord bridge with its fake Discord (`../discord/cmd/hcp-discord-conformance`).
-It needs `psql` and Go; `hcpd` is built from `../../hcp` (or `$HCPD_SRC`,
-or taken from `$HCPD_BIN`). Ports come from 19000–19099.
+Discord bridge with its fake Discord (`../discord/cmd/homewren-discord-conformance`).
+It needs `psql` and Go; `homewren` is built from `../../hfcp` (or `$HOMEWREN_SRC`,
+or taken from `$HOMEWREN_BIN`). Ports come from 19000–19099.
 
 To check another bridge:
 
@@ -29,12 +29,12 @@ To check another bridge:
 | `BRIDGE_FEDERATED` | `true` for a federated network | `false` |
 | `BRIDGE_REACHES` | comma-separated hosts | none |
 | `BRIDGE_FEATURES` | override the features the bridge declares | from `/remote/info` |
-| `CONFORMANCE_BRIDGE_BURST`, `CONFORMANCE_BRIDGE_RATE` | hcpd's per-bridge limit (kept small so every bridge meets `rate_limited`) | `40`, `20` |
+| `CONFORMANCE_BRIDGE_BURST`, `CONFORMANCE_BRIDGE_RATE` | homewren's per-bridge limit (kept small so every bridge meets `rate_limited`) | `40`, `20` |
 
 The suite gives the bridge these environment variables:
 
-- `HCP_URL`: the API base (`http://127.0.0.1:<port>/v1`);
-- `HCP_BRIDGE_TOKEN`: its token;
+- `HOMEWREN_URL`: the API base (`http://127.0.0.1:<port>/v1`);
+- `HOMEWREN_BRIDGE_TOKEN`: its token;
 - `BRIDGE_STATE_DIR`: a directory that survives its restarts;
 - `REMOTE_CONTROL_ADDR`: where to serve the remote control (`127.0.0.1:<port>`).
 
@@ -47,14 +47,14 @@ household member, never the owner.
 
 A small JSON-over-HTTP API that stands for the other network's people. A
 bridge for a real network serves it from a test build, in front of a fake
-of that network (as `hcp-discord-conformance` does with `fakediscord`).
+of that network (as `homewren-discord-conformance` does with `fakediscord`).
 Serve it on the loopback interface only; it has no authentication.
 
 | Request | Meaning |
 | --- | --- |
 | `GET /remote/info` → `{name, features: [...], unknown_target?}` | what the bridge supports (below). `unknown_target` is text that is well-formed for the network but names nobody (default `unknown-target-1`) |
-| `POST /remote/users` `{id, name, account?}` → `{target}` | someone joins the network. `account` is only ever the owner's address (`alice`): this is Alice's own account on the network (only with `act_as`). `target` is the text after `<net>/` that opens a direct chat with them from HCP |
-| `POST /remote/chats` `{id, title, members: [ids], history?: [{from, text}], portal?}` → `{target}` | a group chat with Alice's account in it: the bridge should make a portal for it, and import `history` (`import`). With `"portal": false` the chat is made but the bridge doesn't link it: only opening it from HCP by its `target` does (`open_group`). `target` is the text after `<net>/` that opens it. (`owner`, sent by older versions, is ignored) |
+| `POST /remote/users` `{id, name, account?}` → `{target}` | someone joins the network. `account` is only ever the owner's address (`alice`): this is Alice's own account on the network (only with `act_as`). `target` is the text after `<net>/` that opens a direct chat with them from HFCP |
+| `POST /remote/chats` `{id, title, members: [ids], history?: [{from, text}], portal?}` → `{target}` | a group chat with Alice's account in it: the bridge should make a portal for it, and import `history` (`import`). With `"portal": false` the chat is made but the bridge doesn't link it: only opening it from HFCP by its `target` does (`open_group`). `target` is the text after `<net>/` that opens it. (`owner`, sent by older versions, is ignored) |
 | `POST /remote/chats/{chat}/members` `{user}`, `DELETE /remote/chats/{chat}/members/{user}` | someone joins or leaves (`members`) |
 | `POST /remote/messages` `{chat, from, text, reply_to?, files?: [{name, mime, data}]}` → message | someone writes (`data` is base64) |
 | `PATCH /remote/messages/{id}` `{text}`, `DELETE /remote/messages/{id}` | they edit or delete it |
@@ -71,7 +71,7 @@ any label the network shows in the text (labelled relay).
 **Direct chats.** The chat id `@<user id>` (such as `@dave`) is the direct
 chat between Alice's account and that user, in every request that takes a
 chat (`POST /remote/messages`, `GET /remote/chats/@dave/messages`). It
-exists once Alice opened it from HCP (`open`).
+exists once Alice opened it from HFCP (`open`).
 
 Remote-control ids and the network's ids may differ (Discord snowflakes);
 that is why `target` is returned, and the suite opens `<net>/<target>`.
@@ -104,11 +104,11 @@ scoping and rate limits. The rest run only when declared, and are skipped otherw
 
 ## Results today
 
-Against the one-owner hcpd:
+Against the one-owner homewren:
 
 - `loopback`: all checks pass, `open`, `open_group` and `labels` included.
 - `discord` (fake Discord): being moved to the one-owner API (it doesn't
-  start yet: it reads `device` from `GET /bridge` as an object, and hcpd
+  start yet: it reads `device` from `GET /bridge` as an object, and homewren
   sends the device id as a string). It will declare `open`, `open_group`
   and `labels`. Not declared:
   `act_as` (Discord has no linked accounts in this bridge), `members`

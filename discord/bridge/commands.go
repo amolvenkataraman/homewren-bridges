@@ -9,7 +9,7 @@ import (
 	"sort"
 	"strings"
 
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/hfcp"
 )
 
 const help = `Discord bridge commands:
@@ -20,7 +20,7 @@ You can also start a chat with discord/<channel id> or discord/<user id> in New 
 
 // command answers the owner when they write to the bridge's own user in
 // their direct conversation with it. Nobody else can reach that user.
-func (b *Bridge) command(ctx context.Context, conv string, m *hcp.Message) error {
+func (b *Bridge) command(ctx context.Context, conv string, m *hfcp.Message) error {
 	if !b.owner(m.From.Addr) || m.Origin != nil || m.Deleted {
 		return nil
 	}
@@ -69,8 +69,8 @@ func (b *Bridge) command(ctx context.Context, conv string, m *hcp.Message) error
 	default:
 		reply = help
 	}
-	in := hcp.SendInput{Txn: "reply:" + m.ID, Type: "msg.text", Body: &hcp.Body{Text: reply}, ReplyTo: &m.ID}
-	return b.hcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", "", in, nil)
+	in := hfcp.SendInput{Txn: "reply:" + m.ID, Type: "msg.text", Body: &hfcp.Body{Text: reply}, ReplyTo: &m.ID}
+	return b.hfcp.Do(ctx, "POST", "/conversations/"+url.PathEscape(conv)+"/messages", "", in, nil)
 }
 
 func (b *Bridge) listChannels() string {

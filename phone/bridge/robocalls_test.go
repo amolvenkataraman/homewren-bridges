@@ -7,9 +7,9 @@ import (
 	"testing"
 	"time"
 
-	"hcp-bridges/phone/bridge"
-	"hcp-bridges/phone/fakesip"
-	"hcp-bridges/phone/hcp"
+	"homewren-bridges/phone/bridge"
+	"homewren-bridges/phone/fakesip"
+	"homewren-bridges/phone/hfcp"
 )
 
 // A flood of robocalls while the line is in use: each number is in the
@@ -29,7 +29,7 @@ func TestRobocalls(t *testing.T) {
 		down(t, x)
 	}
 	c.Hangup()
-	r.alice.seen("the end", func(c hcp.Call) bool { return r.alice.callNow(first.ID).State == "ended" })
+	r.alice.seen("the end", func(c hfcp.Call) bool { return r.alice.callNow(first.ID).State == "ended" })
 	x, err := r.sip.Call(stranger, line, fakesip.Phone{})
 	if err != nil {
 		t.Fatal(err)
@@ -50,7 +50,7 @@ func TestRobocalls(t *testing.T) {
 	}
 	x.Hangup()
 	for i := range 20 {
-		from := func(m message) bool { return m.Type == "hcp.call" && m.From.Addr == "tel/"+robot(i) }
+		from := func(m message) bool { return m.Type == "hfcp.call" && m.From.Addr == "tel/"+robot(i) }
 		r.alice.got("missed call "+robot(i), from)
 		if n := r.alice.count(from); n != 1 {
 			t.Errorf("%s is there %d times", robot(i), n)

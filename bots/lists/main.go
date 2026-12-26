@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
-// Command lists is a household shopping-list bot for HCP (spec §11). It
-// talks only to your own HCP server: no other host, no cloud, no AI. See
+// Command lists is a household shopping-list bot for HFCP (spec §11). It
+// talks only to your own HFCP server: no other host, no cloud, no AI. See
 // README.md.
 package main
 
@@ -18,9 +18,9 @@ import (
 )
 
 func main() {
-	base, token := os.Getenv("HCP_URL"), os.Getenv("HCP_BOT_TOKEN")
+	base, token := os.Getenv("HOMEWREN_URL"), os.Getenv("HOMEWREN_BOT_TOKEN")
 	if base == "" || token == "" {
-		log.Fatal("HCP_URL (the server's API base, such as https://chat.home.example/v1) and HCP_BOT_TOKEN are required")
+		log.Fatal("HOMEWREN_URL (the server's API base, such as https://chat.home.example/v1) and HOMEWREN_BOT_TOKEN are required")
 	}
 	state := os.Getenv("LISTS_STATE")
 	if state == "" {
@@ -40,7 +40,7 @@ func runBot(ctx context.Context, base, token, state string, logger *log.Logger) 
 	}
 	// The token must never cross the network in the clear.
 	if u.Scheme != "https" && !(u.Scheme == "http" && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost")) {
-		return errors.New("HCP_URL must be https (plain http only to this machine, for testing)")
+		return errors.New("HOMEWREN_URL must be https (plain http only to this machine, for testing)")
 	}
 	st, err := openStore(state)
 	if err != nil {

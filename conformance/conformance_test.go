@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 
 // Package conformance checks that a bridge behaves as spec §10 says,
-// against a real hcpd. See README.md for how to point it at a bridge.
+// against a real homewren. See README.md for how to point it at a bridge.
 package conformance
 
 import (
@@ -36,7 +36,7 @@ type rfile struct {
 	Data []byte `json:"data"`
 }
 
-// An HCP message, as a person's app sees it.
+// An HFCP message, as a person's app sees it.
 type hmsg struct {
 	ID   string `json:"id"`
 	N    int64  `json:"n"`
@@ -170,7 +170,7 @@ func TestConformance(t *testing.T) {
 }
 
 // TestConformanceDiscord checks the Discord bridge against its fake
-// Discord, through its adapter (../discord/cmd/hcp-discord-conformance).
+// Discord, through its adapter (../discord/cmd/homewren-discord-conformance).
 func TestConformanceDiscord(t *testing.T) {
 	if os.Getenv("BRIDGE_CMD") != "" {
 		t.Skip("BRIDGE_CMD names another bridge")
@@ -190,7 +190,7 @@ func run(t *testing.T, tg target) {
 		t.Fatal(setupErr)
 	}
 	s := &suite{t: t, logs: t.TempDir(), targets: map[string]string{}}
-	s.base = startHCPD(t)
+	s.base = startHomewren(t)
 	s.alice = login(t, s.base, "alice", "alice-password")
 	s.bob = register(t, s.base, "bob")
 
@@ -204,13 +204,13 @@ func run(t *testing.T, tg target) {
 	s.alice.must("POST", "/admin/bridges", map[string]any{"owner": "alice", "net": tg.net,
 		"name": tg.name, "federated": tg.federated, "reaches": tg.reaches}, &reg)
 	s.bridge, s.token = reg.Bridge, reg.Token
-	if !strings.HasPrefix(reg.Token, "hcp_bridge_") || s.bridge.Owner != "alice" || s.bridge.User != "*"+tg.net+"/alice" {
+	if !strings.HasPrefix(reg.Token, "hfcp_bridge_") || s.bridge.Owner != "alice" || s.bridge.User != "*"+tg.net+"/alice" {
 		t.Fatalf("registration: owner %q, user %q", s.bridge.Owner, s.bridge.User)
 	}
 
 	s.r = &remote{t: t, base: fmt.Sprintf("http://127.0.0.1:%d", port(t))}
 	s.argv = tg.argv
-	s.environ = append(os.Environ(), "HCP_URL="+s.base, "HCP_BRIDGE_TOKEN="+reg.Token,
+	s.environ = append(os.Environ(), "HOMEWREN_URL="+s.base, "HOMEWREN_BRIDGE_TOKEN="+reg.Token,
 		"BRIDGE_STATE_DIR="+filepath.Join(t.TempDir(), "state"), "REMOTE_CONTROL_ADDR="+strings.TrimPrefix(s.r.base, "http://"))
 	s.startBridge(t)
 	t.Cleanup(func() {
@@ -310,11 +310,11 @@ func (s *suite) history(id string) []hmsg {
 	return page.Messages
 }
 
-// one waits for exactly one HCP message with this text, and returns it.
+// one waits for exactly one HFCP message with this text, and returns it.
 func (s *suite) one(t *testing.T, convID, text string) hmsg {
 	t.Helper()
 	var got []hmsg
-	waitFor(t, "HCP message "+text, func() bool {
+	waitFor(t, "HFCP message "+text, func() bool {
 		got = got[:0]
 		for _, m := range s.history(convID) {
 			if m.text() == text {
@@ -909,7 +909,7 @@ func (s *suite) importHistory(t *testing.T) {
 }
 
 func (s *suite) rateLimits(t *testing.T) {
-	// hcpd runs with a small per-bridge limit (harness_test.go), so a burst
+	// homewren runs with a small per-bridge limit (harness_test.go), so a burst
 	// from the remote network meets rate_limited; nothing may be lost or doubled.
 	chat, c := s.chat(t, "Burst", nil)
 	const n = 60

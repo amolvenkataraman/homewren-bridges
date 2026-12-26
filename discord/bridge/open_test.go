@@ -6,8 +6,8 @@ import (
 	"errors"
 	"testing"
 
-	"hcp-bridges/discord/discordapi"
-	"hcp-bridges/discord/hcp"
+	"homewren-bridges/discord/discordapi"
+	"homewren-bridges/discord/hfcp"
 )
 
 func TestSnowflake(t *testing.T) {
@@ -39,8 +39,8 @@ func TestOpenError(t *testing.T) {
 		{&discordapi.Error{Status: 503}, "bridge.unreachable"},
 		{&discordapi.Error{Status: 401}, "bridge.unreachable"},
 		{errors.New("dial tcp: connection refused"), "bridge.unreachable"},
-		{&hcp.Error{Status: 403, Code: "reach.denied"}, "reach.denied"},
-		{&hcp.Error{Status: 403, Code: "bridge.act_as"}, "bridge.not_allowed"},
+		{&hfcp.Error{Status: 403, Code: "reach.denied"}, "reach.denied"},
+		{&hfcp.Error{Status: 403, Code: "bridge.act_as"}, "bridge.not_allowed"},
 		{errNotText, "bridge.not_allowed"},
 	} {
 		if got := openError(c.err); got.Code != c.code || got.Message == "" {
