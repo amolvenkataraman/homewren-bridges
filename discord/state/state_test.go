@@ -26,8 +26,8 @@ func TestMigrateVersion1(t *testing.T) {
    "conv": "c_0001", "owner": "dave", "webhook_id": "333333333333333333", "webhook_token": "made-up-webhook-token"}
  },
  "messages": {
-  "444444444444444444": {"discord": "444444444444444444", "channel": "111111111111111111", "hfcp": "m_0001", "conv": "c_0001", "author": "dc.555555555555555555"},
-  "666666666666666666": {"discord": "666666666666666666", "channel": "111111111111111111", "hfcp": "m_0002", "conv": "c_0001", "webhook": true, "reacted": ["👍"]}
+  "444444444444444444": {"discord": "444444444444444444", "channel": "111111111111111111", "hcp": "m_0001", "conv": "c_0001", "author": "dc.555555555555555555"},
+  "666666666666666666": {"discord": "666666666666666666", "channel": "111111111111111111", "hcp": "m_0002", "conv": "c_0001", "webhook": true, "reacted": ["👍"]}
  },
  "users": {
   "555555555555555555": {"discord": "555555555555555555", "addr": "dc.555555555555555555", "name": "Charlie (Discord)", "avatar": "abc"}
@@ -311,4 +311,50 @@ func TestPrune(t *testing.T) {
 	}
 	defer s.Close()
 	check(s)
+}
+
+// Files written before the protocol was renamed keep their message links,
+// pending posts and cursor, from the journal and from a snapshot, and so do
+// the changes made after.
+func TestFilesFromBeforeTheRename(t *testing.T) {
+	journal := `{"portal":{"channel":"1","name":"general","conv":"c_1","webhook_id":"5","webhook_token":"made-up"}}
+{"message":{"discord":"10","channel":"1","hcp":"m_10","conv":"c_1","author":"discord/9"}}
+{"message":{"discord":"11","channel":"1","hcp":"m_11","conv":"c_1","webhook":true}}
+{"pending":{"hcp":"m_12","channel":"1","after":"11"}}
+{"cursor":77}
+`
+	snapshot := `{"version":2,"cursor":77,"portals":{"1":{"channel":"1","name":"general","conv":"c_1"}},
+		"messages":{"10":{"discord":"10","channel":"1","hcp":"m_10","conv":"c_1","author":"discord/9"},"11":{"discord":"11","channel":"1","hcp":"m_11","conv":"c_1","webhook":true}},
+		"users":{},"pending":{"m_12":{"hcp":"m_12","channel":"1","after":"11"}}}`
+	for name, text := range map[string]string{".journal": journal, "": snapshot} {
+		path := filepath.Join(t.TempDir(), "state.json")
+		if err := os.WriteFile(path+name, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		for try := range 2 { // as it was, and after this version wrote to it
+			s, err := Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if m := s.Message("10"); m == nil || m.HFCP != "m_10" {
+				t.Errorf("%q, try %d: message from Discord %+v", name, try, m)
+			}
+			if m := s.MessageByHFCP("m_11"); m == nil || m.Discord != "11" {
+				t.Errorf("%q, try %d: message from home %+v", name, try, m)
+			}
+			if p := s.Pending("m_12"); p == nil || p.HFCP != "m_12" {
+				t.Errorf("%q, try %d: pending %+v", name, try, p)
+			}
+			if s.Cursor() != 77 {
+				t.Errorf("%q, try %d: cursor %d", name, try, s.Cursor())
+			}
+			if err := s.PutMessage(Message{Discord: "20", Channel: "1", HFCP: "m_20", Conv: "c_1"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := s.compact(); err != nil {
+				t.Fatal(err)
+			}
+			s.Close()
+		}
+	}
 }

@@ -48,7 +48,7 @@ func TestMain(m *testing.M) {
 		if homewrenBin == "" {
 			src := os.Getenv("HOMEWREN_SRC")
 			if src == "" {
-				src, _ = filepath.Abs(filepath.Join("..", "..", "hfcp"))
+				src, _ = filepath.Abs(filepath.Join("..", "..", "homewren"))
 			}
 			homewrenBin = filepath.Join(dir, "homewren")
 			if setupErr = goBuild(src, "./cmd/homewren", homewrenBin); setupErr != nil {

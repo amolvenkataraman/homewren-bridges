@@ -158,7 +158,7 @@ install -m 0600 /dev/stdin /etc/homewren-discord/alice.discord-token
 
 ```ini
 [Unit]
-Description=HFCP Discord bridge for %i
+Description=Homewren Discord bridge for %i
 # Start after homewren when it runs here (adjust the name to your homewren unit).
 # The bridge also waits for homewren itself, so this is about order, not need.
 Wants=network-online.target homewren.service
@@ -226,21 +226,43 @@ If your systemd is older than 247 (no `%d`), use a root-owned 0600
 `HOMEWREN_BRIDGE_TOKEN=…` and `DISCORD_BOT_TOKEN=…` instead of the
 `LoadCredential` and `Environment` lines.
 
+### Upgrading from `hcp-discord`
+
+The program, its settings and its folders have new names; the state file is
+the same. Move it along: with an empty state folder the bridge no
+longer knows its chats, nor which messages it already carried.
+
+```
+systemctl disable --now hcp-discord@alice
+useradd --system --home-dir /var/lib/homewren-discord --shell /usr/sbin/nologin homewren-discord
+mv /var/lib/hcp-discord /var/lib/homewren-discord
+chown -R homewren-discord: /var/lib/homewren-discord
+mv /etc/hcp-discord /etc/homewren-discord
+mv /etc/homewren-discord/alice.hcp-token /etc/homewren-discord/alice.hfcp-token
+```
+
+In `alice.json`, `hcp_url` is now `hfcp_url`, and `state` points at the new
+folder. `HCP_…` in the environment is now `HOMEWREN_…`. Then install the
+program and the unit above. A setting left under its old name stops the
+bridge, and it says which.
+
+### When something fails
+
 What the bridge does about failures, so `Restart=always` is a last resort:
 
-- **homewren down or restarting.** At start the bridge waits for homewren (backoff
-  up to a minute) instead of exiting. While running, requests homewren doesn't
+- **Homewren down or restarting.** At start the bridge waits for Homewren (backoff
+  up to a minute) instead of exiting. While running, requests Homewren doesn't
   answer (refused, reset, timed out) or answers with a 5xx are tried again
   for about 25 s, and then the event waits and is tried again, at most a
-  minute apart, for as long as homewren is away. Discord events queue in order
+  minute apart, for as long as Homewren is away. Discord events queue in order
   behind it (1024 in memory); past that Discord replays them when the
-  Gateway session resumes. When homewren is back the bridge also runs a
+  Gateway session resumes. When Homewren is back the bridge also runs a
   catch-up (below), so messages are recovered even if events were lost
   while the Discord connection stayed up.
 - **Discord down or failing.** HFCP messages wait the same way: the event
   cursor doesn't move past a message that failed for a passing reason, so
   a restart replays it. A message Discord refuses for good is marked
-  `failed` at home with the reason. If homewren and Discord both answer and
+  `failed` at home with the reason. If Homewren and Discord both answer and
   one message still fails five times, it is given up and marked `failed`,
   so it can't block the rest.
 - **Crashes.** Each post is recorded as pending before it is made. After a
@@ -250,7 +272,7 @@ What the bridge does about failures, so `Restart=always` is a last resort:
 - **Files.** A file that fails to copy for a passing reason is tried three
   times before it becomes `[file not bridged: name]`.
 - **Timeouts.** Connecting and TLS take at most 10 s; a Discord request at
-  most 2 minutes (headers within 30 s); a homewren request a minute (uploads
+  most 2 minutes (headers within 30 s); a Homewren request a minute (uploads
   and downloads 5); the event long-poll its own 30 s plus 20 s.
 
 ### Recommended bot setup
@@ -345,25 +367,25 @@ Discord's rate limits are respected per route (the `X-RateLimit-*` headers,
 429 `retry_after`, global limits); HFCP's `rate_limited` is waited out after
 `retry_after`. The Gateway heartbeats, notices a dead connection (no ACK),
 and resumes the session so nothing said during a blip is lost. Outages of
-homewren or Discord, crashes and failed files are covered under "Running in
+Homewren or Discord, crashes and failed files are covered under "Running in
 production".
 
 ### Presence
 
 With the Presence Intent on, the bridge reports Discord people's state to
-homewren (`PUT /v1/bridge/users/{addr}/presence`): online (and "on their
+Homewren (`PUT /v1/bridge/users/{addr}/presence`): online (and "on their
 phone" when that's the only place), idle, do not disturb, offline. Only for
-people the bridge already knows and who are in a server the bot is in; homewren
+people the bridge already knows and who are in a server the bot is in; Homewren
 shows it to the household members who share a portal with them. Discord
 shows invisible people as offline, so HFCP does too. Activities and custom
 statuses are never read. The bridge repeats states every four minutes while
-its Discord session is up (homewren forgets them after ten), and again when
-homewren comes back.
+its Discord session is up (Homewren forgets them after ten), and again when
+Homewren comes back.
 
 If the intent is off, Discord closes the first connection (4014); the
 bridge logs that and connects again without it, five seconds later.
 
-Nothing goes the other way: Discord's lock is red, so homewren never lets this
+Nothing goes the other way: Discord's lock is red, so Homewren never lets this
 bridge know its owner's status (spec §6.12), and the bot itself shows
 Discord's default.
 
@@ -375,7 +397,7 @@ relayed. It does this:
 
 - at every start, and whenever the Gateway starts a new session (Discord
   refused to resume one): a new session replays nothing;
-- when homewren comes back after an outage, or anything had to wait one out:
+- when Homewren comes back after an outage, or anything had to wait one out:
   if the Gateway's 1024-event queue overflowed and Discord didn't replay
   what it dropped, the messages are fetched instead.
 
@@ -409,20 +431,20 @@ demand). `TestOpenChatStub` runs the bridge against `fakediscord` and a
 small stub of the HFCP API, for open-chat answers and DM portals. With
 `DATABASE_URL` set (for example
 `postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable`), the other `bridge`
-tests build homewren from `../../hfcp` (or `$HOMEWREN_SRC`), make their own database
-with `psql`, run homewren, and check messages, edits, deletes, replies,
+tests build Homewren from `../../homewren` (or `$HOMEWREN_SRC`), make their own database
+with `psql`, run Homewren, and check messages, edits, deletes, replies,
 reactions and files both ways, labelled relay, the red lock, resume, rate
 limits, chat-command linking, open-chat (channels, DMs, errors), DMs from
 strangers under the contact rules, and restarts. `outage_test.go` kills
-and restarts homewren (an outage several times the client's retry window, and
-a bridge started before homewren), fails Discord's REST API and CDN, and
+and restarts Homewren (an outage several times the client's retry window, and
+a bridge started before Homewren), fails Discord's REST API and CDN, and
 crashes the bridge between a post and its mapping. `catchup_test.go`
-checks each catch-up trigger (a start, a refused resume, homewren coming back
+checks each catch-up trigger (a start, a refused resume, Homewren coming back
 after events were lost) and the age and count limits, with messages dated
 in the past (`fakediscord.SayAt`), and the notice. `presence_test.go` checks presence
-with the intent on and off, and after homewren restarts. The database is dropped
-afterwards. If another homewren on the machine holds the calls port, set
-`HOMEWREN_CALLS=off` for the tests' homewren.
+with the intent on and off, and after Homewren restarts. The database is dropped
+afterwards. If another Homewren on the machine holds the calls port, set
+`HOMEWREN_CALLS=off` for the tests' Homewren.
 
 The bridge conformance suite (`../conformance`) also runs this bridge,
 through `cmd/homewren-discord-conformance`: the bridge plus `fakediscord`, with
@@ -434,7 +456,7 @@ them, and the bot's plain posts there are reported with the owner as
 `portal` left on; the others are opened from HFCP like any.
 
 `cmd/fakediscord` runs fake Discords as a separate process with a small
-control API, for the load tests in `hfcp/tools/loadtest` (see its README).
+control API, for the load tests in `homewren/tools/loadtest` (see its README).
 
 ## Limits
 
@@ -470,6 +492,6 @@ control API, for the load tests in `hfcp/tools/loadtest` (see its README).
   (`state.MaxAge`, `state.MaxPerChannel`; about 250 bytes each). An edit,
   delete or reaction on an older message isn't carried, and a reply to one
   arrives without its reference.
-- One message that keeps failing for a passing reason while homewren and
+- One message that keeps failing for a passing reason while Homewren and
   Discord both answer is given up after five tries and marked `failed`.
 - HFCP text longer than 2000 characters is cut for Discord.

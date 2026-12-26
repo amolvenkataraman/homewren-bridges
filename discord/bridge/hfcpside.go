@@ -45,7 +45,7 @@ func (b *Bridge) hfcpLoop(ctx context.Context) error {
 				return ctx.Err()
 			}
 			if e, ok := err.(*hfcp.Error); ok && e.Status == 401 {
-				return fmt.Errorf("hfcp refused the bridge token: %w", err)
+				return fmt.Errorf("the server refused the bridge token: %w", err)
 			}
 			down = down || transient(err)
 			b.log.Printf("hfcp events: %v", err)

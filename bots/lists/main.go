@@ -18,6 +18,9 @@ import (
 )
 
 func main() {
+	if err := renamed(); err != nil {
+		log.Fatal(err)
+	}
 	base, token := os.Getenv("HOMEWREN_URL"), os.Getenv("HOMEWREN_BOT_TOKEN")
 	if base == "" || token == "" {
 		log.Fatal("HOMEWREN_URL (the server's API base, such as https://chat.home.example/v1) and HOMEWREN_BOT_TOKEN are required")
@@ -48,4 +51,19 @@ func runBot(ctx context.Context, base, token, state string, logger *log.Logger) 
 	}
 	b := &bot{c: &client{base: strings.TrimRight(base, "/"), token: token, http: http.DefaultClient}, st: st, log: logger}
 	return b.run(ctx)
+}
+
+// renamed says which settings still have their old names: they would
+// otherwise be ignored.
+func renamed() error {
+	var out []string
+	for _, k := range []string{"URL", "BOT_TOKEN"} {
+		if os.Getenv("HCP_"+k) != "" {
+			out = append(out, "HCP_"+k+" is now HOMEWREN_"+k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return errors.New("renamed settings: " + strings.Join(out, ", "))
 }

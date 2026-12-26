@@ -62,9 +62,12 @@ type Bridge struct {
 	self hfcpBridge
 	log  *log.Logger
 
-	mu      sync.Mutex
-	saveMu  sync.Mutex // one writer of bridge.json at a time (both loops save)
-	state   struct{ HFCPCursor, LoopCursor int64 }
+	mu     sync.Mutex
+	saveMu sync.Mutex // one writer of bridge.json at a time (both loops save)
+	state  struct {
+		HFCPCursor int64 `json:"HCPCursor"` // the name existing bridge.json files use
+		LoopCursor int64
+	}
 	portals map[string]string    // Loop chat → HFCP conversation
 	chats   map[string]string    // HFCP conversation → Loop chat
 	convs   map[string]*hfcpConv // conversations, for display names

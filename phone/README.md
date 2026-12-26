@@ -445,7 +445,7 @@ install -m 0600 /dev/stdin /etc/homewren-phone/alice.api-key
 
 ```ini
 [Unit]
-Description=HFCP phone bridge for %i
+Description=Homewren phone bridge for %i
 Wants=network-online.target homewren.service
 After=network-online.target homewren.service
 
@@ -499,16 +499,36 @@ the number (that needs the provider's secrets), and can't join other calls at
 home. A leaked SIP password or API key can cost money: change it at the
 provider.
 
+### Upgrading from `hcp-phone`
+
+The program, its settings and its folders have new names; the state file is
+the same. Move it along: with an empty state folder the bridge no
+longer knows its chats, nor which texts it already handled.
+
+```
+systemctl disable --now hcp-phone@alice
+useradd --system --home-dir /var/lib/homewren-phone --shell /usr/sbin/nologin homewren-phone
+mv /var/lib/hcp-phone /var/lib/homewren-phone
+chown -R homewren-phone: /var/lib/homewren-phone
+mv /etc/hcp-phone /etc/homewren-phone
+mv /etc/homewren-phone/alice.hcp-token /etc/homewren-phone/alice.hfcp-token
+```
+
+In `alice.json`, `hcp_url` is now `hfcp_url`, and `state_dir` points at the new
+folder. `HCP_…` in the environment is now `HOMEWREN_…`. Then install the
+program and the unit above. A setting left under its old name stops the
+bridge, and it says which.
+
 ## Tests
 
 ```
-DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable HOMEWREN_SRC=../../hfcp go test ./...
+DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable go test ./...
 ```
 
-`bridge` runs a real `homewren` with its own database, the bridge, a fake SIP
-provider behind a fake home router (`fakesip`) and fake texting APIs
-(`faketext`), with real sound measured at both ends. No test contacts a
-provider.
+`bridge` runs a real `homewren`, built from `../../homewren` (or
+`$HOMEWREN_SRC`), with its own database, the bridge, a fake SIP provider behind
+a fake home router (`fakesip`) and fake texting APIs (`faketext`), with real
+sound measured at both ends. No test contacts a provider.
 
 ### The phone rig
 
@@ -517,14 +537,14 @@ share its misunderstandings. The rig puts other programs in Telnyx's place and
 uses the phone as a household does:
 
 ```
-sudo HOMEWREN_SRC=../../homewren DATABASE_URL=postgres://… phone/rig/run.sh   # about a minute
+sudo DATABASE_URL=postgres://… phone/rig/run.sh   # about a minute
   --all                   every step, about eight minutes
   --long                  a call of ten minutes, and a bridge that never comes back
   --only 'busy|voicemail' some steps
   --shapes                afterwards, read all the mock said with Telnyx's own Python client
 ```
 
-- **Real:** homewren, homewren-phone, the web app in Chromium with a spoken text as its
+- **Real:** Homewren, homewren-phone, the web app in Chromium with a spoken text as its
   microphone, a home router (Linux NAT) in between.
 - **Pretend:** the phone company. Calls are [Asterisk](https://www.asterisk.org),
   set up as Telnyx describes its SIP connections with a login: TLS, digest, SRTP,

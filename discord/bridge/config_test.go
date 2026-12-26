@@ -9,6 +9,7 @@ import (
 	"strings"
 	"testing"
 
+	"homewren-bridges/discord/fakediscord"
 	"homewren-bridges/discord/state"
 )
 
@@ -116,5 +117,49 @@ func TestTokenFiles(t *testing.T) {
 	t.Setenv("HOMEWREN_BRIDGE_TOKEN", "hfcp_bridge_env")
 	if c, err := LoadConfig(cfg); err != nil || c.HFCPToken != "hfcp_bridge_env" || c.DiscordToken != "from-env" {
 		t.Fatalf("from the environment: %+v %v", c, err)
+	}
+}
+
+// Settings under their old names are one error that gives every new name.
+func TestRenamedSettings(t *testing.T) {
+	cfg := filepath.Join(t.TempDir(), "c.json")
+	os.WriteFile(cfg, []byte(`{"hcp_url": "http://127.0.0.1:1/v1"}`), 0o600)
+	t.Setenv("HCP_BRIDGE_TOKEN", "made-up")
+	t.Setenv("DISCORD_BOT_TOKEN", "made-up-bot-token")
+	want := `renamed settings: "hcp_url" in ` + cfg + ` is now "hfcp_url", HCP_BRIDGE_TOKEN is now HOMEWREN_BRIDGE_TOKEN`
+	if _, err := LoadConfig(cfg); err == nil || err.Error() != want {
+		t.Fatalf("%v, want %s", err, want)
+	}
+	os.WriteFile(cfg, []byte(`{"hfcp_url": "http://127.0.0.1:1/v1"}`), 0o600)
+	t.Setenv("HCP_BRIDGE_TOKEN", "")
+	t.Setenv("HCP_BRIDGE_TOKEN_FILE", cfg)
+	if _, err := LoadConfig(cfg); err == nil || err.Error() != "renamed settings: HCP_BRIDGE_TOKEN_FILE is now HOMEWREN_BRIDGE_TOKEN_FILE" {
+		t.Fatalf("a token file: %v", err)
+	}
+}
+
+// Linking a channel again takes the webhook it has from before the default
+// name changed, and doesn't leave a second one.
+func TestWebhookFromBeforeTheRename(t *testing.T) {
+	fake := fakediscord.New()
+	t.Cleanup(fake.Close)
+	general, random := fake.AddChannel("general"), fake.AddChannel("random")
+	b, err := New(Config{HFCPURL: "http://127.0.0.1:1/v1", HFCPToken: "t", DiscordToken: fake.Token, DiscordAPI: fake.API(),
+		State: filepath.Join(t.TempDir(), "state.json")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer b.Close()
+	ctx := t.Context()
+	old, err := b.dc.CreateWebhook(ctx, general.ID, "HCP bridge")
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.botID = old.User.ID
+	if wh, err := b.webhook(ctx, general.ID); err != nil || wh.ID != old.ID {
+		t.Errorf("webhook %+v %v, want %s", wh, err, old.ID)
+	}
+	if wh, err := b.webhook(ctx, random.ID); err != nil || wh.Name != "HFCP bridge" {
+		t.Errorf("a new channel's webhook %+v %v", wh, err)
 	}
 }

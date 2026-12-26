@@ -4,14 +4,16 @@
 # run.sh: the phone, as a household uses it, with a mock in the phone
 # company's place. See "The phone rig" in ../README.md.
 #
-#   sudo HOMEWREN_SRC=../../homewren phone/rig/run.sh            the short run
+#   sudo phone/rig/run.sh                                    the short run
 #   sudo … phone/rig/run.sh --all                            everything but the long call
 #   sudo … phone/rig/run.sh --long                           one call of ten minutes
 #   sudo … phone/rig/run.sh --only 'busy|voicemail'          some of it
 #   … --shapes                    and then: is the mock like Telnyx's own client says?
 #
-# DATABASE_URL names a Postgres where the rig may make a database of its own
-# (homewren_rig_…, dropped again); the default is docker compose's.
+# The server is built from ../homewren, next to this repository, or from
+# HOMEWREN_SRC. DATABASE_URL names a Postgres where the rig may make a
+# database of its own (homewren_rig_…, dropped again); the default is docker
+# compose's.
 # HOMEWREN_SPEECH_MODEL (docs/03 of the server) also has the voicemail written down.
 #
 # Everything runs in three network namespaces that have no way out of this
@@ -20,7 +22,7 @@
 # reached, whatever is misconfigured. Root is needed to make them.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
-src=${HOMEWREN_SRC:-$here/../../../hfcp}
+src=${HOMEWREN_SRC:-$here/../../../homewren}
 work=${RIG_WORK:-$(mktemp -d /tmp/phone-rig-XXXXXX)}
 mkdir -p "$work"
 export RIG_WORK=$work

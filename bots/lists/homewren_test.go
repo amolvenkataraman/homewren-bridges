@@ -2,9 +2,9 @@
 
 package main
 
-// The end-to-end test runs a real homewren (built from ../../../hfcp, or
+// The end-to-end test runs a real homewren (built from ../../../homewren, or
 // $HOMEWREN_SRC) on a port in 19000–19099, against its own database, created and
-// dropped with psql. It needs DATABASE_URL, as the hfcp tests do.
+// dropped with psql. It needs DATABASE_URL, as the server's tests do.
 
 import (
 	"bytes"
@@ -40,7 +40,7 @@ func TestMain(m *testing.M) {
 		defer os.RemoveAll(dir)
 		src := os.Getenv("HOMEWREN_SRC")
 		if src == "" {
-			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "hfcp"))
+			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "homewren"))
 		}
 		homewrenBin = filepath.Join(dir, "homewren")
 		cmd := exec.Command("go", "build", "-o", homewrenBin, "./cmd/homewren")

@@ -365,7 +365,7 @@ func (b *Bridge) follow(ctx context.Context) error {
 			}
 			var he *hfcp.Error
 			if errors.As(err, &he) && he.Status == 401 {
-				return fmt.Errorf("hfcp refused the bridge token: %w", err)
+				return fmt.Errorf("the server refused the bridge token: %w", err)
 			}
 			b.log.Printf("hfcp events: %v", err)
 			if sleepCtx(ctx, b.short(3*time.Second)) != nil {

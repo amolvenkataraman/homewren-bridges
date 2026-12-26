@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -162,6 +163,31 @@ func (d *Duration) UnmarshalJSON(b []byte) error {
 	return err
 }
 
+// renamed says which settings still have their old names, all at once: they
+// would otherwise be ignored, or refused without saying why.
+func renamed(path string, file []byte) error {
+	var out []string
+	var old struct {
+		URL json.RawMessage `json:"hcp_url"`
+	}
+	if json.Unmarshal(file, &old) == nil && old.URL != nil {
+		out = append(out, fmt.Sprintf("\"hcp_url\" in %s is now \"hfcp_url\"", path))
+	}
+	env := os.Environ()
+	slices.Sort(env)
+	for _, kv := range env {
+		k, v, _ := strings.Cut(kv, "=")
+		name, ok := strings.CutPrefix(k, "HCP_")
+		if ok && v != "" && (name == "BRIDGE_TOKEN" || name == "BRIDGE_TOKEN_FILE" || strings.HasPrefix(name, "PHONE_")) {
+			out = append(out, k+" is now HOMEWREN_"+name)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return errors.New("renamed settings: " + strings.Join(out, ", "))
+}
+
 // secret reads a secret from the environment: NAME itself, or the file
 // NAME_FILE names (a systemd credential, say). Setting both is an error,
 // and so is a named file that can't be read or is empty.
@@ -189,6 +215,9 @@ func LoadConfig(path string) (Config, error) {
 	var c Config
 	b, err := os.ReadFile(path)
 	if err != nil {
+		return c, err
+	}
+	if err := renamed(path, b); err != nil {
 		return c, err
 	}
 	dec := json.NewDecoder(bytes.NewReader(b))

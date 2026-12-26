@@ -39,7 +39,7 @@ Licence: AGPL-3.0-or-later. Dependencies: the Go standard library only.
    ```
    HOMEWREN_URL=https://chat.home.example/v1 \
    HOMEWREN_BOT_TOKEN=hfcp_bot_… \
-   LISTS_STATE=/var/lib/hfcp-lists/lists.json \
+   LISTS_STATE=/var/lib/homewren-lists/lists.json \
    go run .
    ```
 
@@ -76,7 +76,7 @@ replayed after a crash never produce a second answer.
 DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disable go test ./...
 ```
 
-The end-to-end test builds `homewren` from `../../../hfcp` (or `$HOMEWREN_SRC`),
+The end-to-end test builds `homewren` from `../../../homewren` (or `$HOMEWREN_SRC`),
 runs it on a port in 19000–19099 against a database it creates and drops,
 and drives the bot as Alice and Bob would: commands, a mention, buttons,
 and a restart.

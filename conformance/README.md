@@ -17,7 +17,7 @@ DATABASE_URL=postgres://homewren:homewren@localhost:5432/homewren?sslmode=disabl
 With no other settings it runs two targets: `TestConformance` against the
 reference bridge (`../loopback`), and `TestConformanceDiscord` against the
 Discord bridge with its fake Discord (`../discord/cmd/homewren-discord-conformance`).
-It needs `psql` and Go; `homewren` is built from `../../hfcp` (or `$HOMEWREN_SRC`,
+It needs `psql` and Go; `homewren` is built from `../../homewren` (or `$HOMEWREN_SRC`,
 or taken from `$HOMEWREN_BIN`). Ports come from 19000–19099.
 
 To check another bridge:
@@ -29,7 +29,7 @@ To check another bridge:
 | `BRIDGE_FEDERATED` | `true` for a federated network | `false` |
 | `BRIDGE_REACHES` | comma-separated hosts | none |
 | `BRIDGE_FEATURES` | override the features the bridge declares | from `/remote/info` |
-| `CONFORMANCE_BRIDGE_BURST`, `CONFORMANCE_BRIDGE_RATE` | homewren's per-bridge limit (kept small so every bridge meets `rate_limited`) | `40`, `20` |
+| `CONFORMANCE_BRIDGE_BURST`, `CONFORMANCE_BRIDGE_RATE` | Homewren's per-bridge limit (kept small so every bridge meets `rate_limited`) | `40`, `20` |
 
 The suite gives the bridge these environment variables:
 
@@ -104,11 +104,11 @@ scoping and rate limits. The rest run only when declared, and are skipped otherw
 
 ## Results today
 
-Against the one-owner homewren:
+Against the one-owner Homewren:
 
 - `loopback`: all checks pass, `open`, `open_group` and `labels` included.
 - `discord` (fake Discord): being moved to the one-owner API (it doesn't
-  start yet: it reads `device` from `GET /bridge` as an object, and homewren
+  start yet: it reads `device` from `GET /bridge` as an object, and Homewren
   sends the device id as a string). It will declare `open`, `open_group`
   and `labels`. Not declared:
   `act_as` (Discord has no linked accounts in this bridge), `members`

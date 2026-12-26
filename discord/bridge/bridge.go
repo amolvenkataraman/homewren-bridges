@@ -30,6 +30,8 @@ import (
 // Net is the bridge's network name in HFCP.
 const Net = "discord"
 
+const defaultWebhookName = "HFCP bridge"
+
 // Features are what this bridge carries (spec §10.1). Discord has no read
 // receipts, so `read` is not among them.
 var Features = []string{"edit", "delete", "reactions", "replies", "files"}
@@ -75,6 +77,9 @@ func LoadConfig(path string) (Config, error) {
 	if err != nil {
 		return c, err
 	}
+	if err := renamed(path, b); err != nil {
+		return c, err
+	}
 	dec := json.NewDecoder(strings.NewReader(string(b)))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&c); err != nil {
@@ -98,6 +103,27 @@ func LoadConfig(path string) (Config, error) {
 		return c, err
 	}
 	return c, c.check()
+}
+
+// renamed says which settings still have their old names, all at once: they
+// would otherwise be ignored, or refused without saying why.
+func renamed(path string, file []byte) error {
+	var out []string
+	var old struct {
+		URL json.RawMessage `json:"hcp_url"`
+	}
+	if json.Unmarshal(file, &old) == nil && old.URL != nil {
+		out = append(out, fmt.Sprintf("\"hcp_url\" in %s is now \"hfcp_url\"", path))
+	}
+	for _, k := range []string{"BRIDGE_TOKEN", "BRIDGE_TOKEN_FILE"} {
+		if os.Getenv("HCP_"+k) != "" {
+			out = append(out, "HCP_"+k+" is now HOMEWREN_"+k)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return errors.New("renamed settings: " + strings.Join(out, ", "))
 }
 
 // secret reads a token from the environment: NAME itself, or the file
@@ -161,7 +187,7 @@ func (c *Config) check() error {
 		c.MaxFileBytes = 10 << 20
 	}
 	if c.WebhookName == "" {
-		c.WebhookName = "HFCP bridge"
+		c.WebhookName = defaultWebhookName
 	}
 	if c.DiscordAPI == "" {
 		c.DiscordAPI = discordapi.DefaultAPI
@@ -384,6 +410,10 @@ func (b *Bridge) link(ctx context.Context, channel, open string) (*state.Portal,
 	return &p, b.st.PutPortal(p)
 }
 
+// oldWebhookName is what webhook_name's default was: webhooks made then
+// still have it.
+const oldWebhookName = "HCP bridge"
+
 // webhook finds the bridge's webhook in a channel, or makes one
 // (the bot needs Manage Webhooks).
 func (b *Bridge) webhook(ctx context.Context, channel string) (discordapi.Webhook, error) {
@@ -393,7 +423,8 @@ func (b *Bridge) webhook(ctx context.Context, channel string) (discordapi.Webhoo
 		bot := b.botID
 		b.mu.Unlock()
 		for _, w := range whs {
-			if w.Name == b.cfg.WebhookName && w.Token != "" && w.User != nil && w.User.ID == bot {
+			ours := w.Name == b.cfg.WebhookName || w.Name == oldWebhookName && b.cfg.WebhookName == defaultWebhookName
+			if ours && w.Token != "" && w.User != nil && w.User.ID == bot {
 				return w, nil
 			}
 		}

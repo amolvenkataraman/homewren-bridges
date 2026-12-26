@@ -49,7 +49,7 @@ type Portal struct {
 type Message struct {
 	Discord string `json:"discord"`
 	Channel string `json:"channel"`
-	HFCP    string `json:"hfcp"`
+	HFCP    string `json:"hcp"` // the name existing state files use
 	Conv    string `json:"conv"`
 	// Author is the bridged user who sent it from Discord; empty when an
 	// HFCP person sent it and the bridge posted it to Discord.
@@ -63,7 +63,7 @@ type Message struct {
 // left after a crash (or a post with no answer) may have gone out, so the
 // bridge looks for it on Discord before posting again.
 type Pending struct {
-	HFCP    string `json:"hfcp"`
+	HFCP    string `json:"hcp"` // the name existing state files use
 	Channel string `json:"channel"`
 	After   string `json:"after"` // a Discord id from shortly before the post: look after it
 }

@@ -19,9 +19,9 @@ import (
 	"time"
 )
 
-// The end-to-end tests run a real homewren (built from ../../../hfcp, or
+// The end-to-end tests run a real homewren (built from ../../../homewren, or
 // $HOMEWREN_SRC) against its own database, created and dropped with psql.
-// They need DATABASE_URL, as the hfcp tests do.
+// They need DATABASE_URL, as the server's tests do.
 
 var (
 	homewrenBin string
@@ -46,7 +46,7 @@ func TestMain(m *testing.M) {
 		defer os.RemoveAll(dir)
 		src := os.Getenv("HOMEWREN_SRC")
 		if src == "" {
-			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "hfcp"))
+			src, _ = filepath.Abs(filepath.Join("..", "..", "..", "homewren"))
 		}
 		homewrenBin = filepath.Join(dir, "homewren")
 		cmd := exec.Command("go", "build", "-o", homewrenBin, "./cmd/homewren")
@@ -102,7 +102,7 @@ func startHomewren(t *testing.T) *server {
 	if _, err := exec.LookPath("psql"); err != nil {
 		t.Skip("psql is needed to make the test database")
 	}
-	name := fmt.Sprintf("hfcp_phone_e2e_%d_%d", os.Getpid(), dbSerial.Add(1))
+	name := fmt.Sprintf("homewren_phone_e2e_%d_%d", os.Getpid(), dbSerial.Add(1))
 	psql(t, "DROP DATABASE IF EXISTS "+name)
 	psql(t, "CREATE DATABASE "+name)
 	t.Cleanup(func() { psql(t, "DROP DATABASE IF EXISTS "+name+" WITH (FORCE)") })
